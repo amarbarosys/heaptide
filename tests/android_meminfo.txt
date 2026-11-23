@@ -1,0 +1,24 @@
+Applications Memory Usage (in Kilobytes):
+Uptime: 265518 Realtime: 265518
+
+** MEMINFO in pid 3197 [com.amazon.tv.launcher] **
+                   Pss  Private  Private     Swap      Rss     Heap     Heap     Heap
+                 Total    Dirty    Clean    Dirty    Total     Size    Alloc     Free
+                ------   ------   ------   ------   ------   ------   ------   ------
+  Native Heap     2976     2912        0        0     5652     6856     5099     1756
+  Dalvik Heap     2115     1920        0        0     6692     3357     2518      839
+        TOTAL    62955    14836    42308        0   144920    10213     7617     2595
+
+ App Summary
+                       Pss(KB)                        Rss(KB)
+                        ------                         ------
+           Java Heap:     2580                          24336
+         Native Heap:     2912                           5652
+                Code:    42636                         103496
+               Stack:     6776                           6780
+            Graphics:        0                              0
+       Private Other:     2240
+              System:     5811
+             Unknown:                                    4656
+
+           TOTAL PSS:    62955            TOTAL RSS:   144920      TOTAL SWAP (KB):        0

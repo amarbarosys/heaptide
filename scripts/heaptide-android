@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 AMARBARO · amarbaro.org labs
+# heaptide android PKG [--serial S] [--secs N] [--every S] [--out DIR]
+#     a package's memory over time on an Android device, no root: `dumpsys meminfo PKG` every S seconds (default 5) for N seconds
+#     (default 30). The app's own /proc/PID/smaps_rollup is denied to the shell user, and heapprofd needs a debuggable app.
+# heaptide android-diff DIR_A DIR_B     two runs: the last value of each metric, and its growth inside each run
+# DIR/samples.tsv: t_s TAB pid TAB metric TAB pss_kb TAB rss_kb   (metrics: App Summary rows + total + swap; Android 11 column layout)
+set -euo pipefail
+fail() { echo "FAIL heaptide android: $1" >&2; exit 2; }
+
+# DIR/samples.tsv: first and last value, peak and growth (PSS kB) per metric
+summary() {
+  gawk -F'\t' '{ if (!($3 in first)) { first[$3] = $4; order[++n] = $3 } last[$3] = $4; if ($4 > peak[$3]) peak[$3] = $4; pids[$2] = 1; rss[$3] = $5 }
+    END { printf "%-14s %9s %9s %9s %9s %9s\n", "metric", "first", "last", "peak", "growth", "rss_last"
+          for (i = 1; i <= n; i++) { m = order[i]; printf "%-14s %9d %9d %9d %+9d %9d\n", m, first[m], last[m], peak[m], last[m] - first[m], rss[m] }
+          for (p in pids) np++; if (np > 1) print "note: the package restarted during the run (" np " pids), growth spans two processes" }' "$1/samples.tsv"
+}
+
+# one dumpsys meminfo text on stdin -> samples.tsv rows. Columns of the App Summary: label ends at 22, Pss at 32, Rss at 63.
+parse() {
+  tr -d '\r' | gawk -v t="$1" -v pid="$2" -v OFS='\t' '
+    /App Summary/ { s = 1; next }
+    s && /^ +(Java Heap|Native Heap|Code|Stack|Graphics|Private Other|System|Unknown):/ {
+      l = $0; sub(/:.*/, "", l); gsub(/^ +/, "", l); gsub(/ /, "_", l); print t, pid, tolower(l), substr($0, 23, 10) + 0, substr($0, 33) + 0 }
+    /TOTAL PSS:/ { n = split($0, a, /[: ]+/); print t, pid, "total", a[4], a[7]; print t, pid, "swap", a[11], 0; ok = 1 }
+    END { exit !ok }'
+}
+
+android() {
+  local pkg=${1:-} ser=${ANDROID_SERIAL:-} secs=30 every=5 out=.work/heaptide-android
+  [[ -n $pkg && $pkg != -* ]] || fail "usage: heaptide android PKG [--serial S] [--secs N] [--every S] [--out DIR]"; shift
+  while (( $# )); do case $1 in
+    --serial) ser=${2:?--serial S}; shift ;; --secs) secs=${2:?--secs N}; shift ;; --every) every=${2:?--every S}; shift ;; --out) out=${2:?--out DIR}; shift ;;
+    *) fail "unknown option $1" ;; esac; shift; done
+  [[ $secs =~ ^[0-9]+$ && $every =~ ^[0-9]+$ && $every -ge 1 ]] || fail "--secs and --every take whole seconds"
+  if [[ -z $ser ]]; then  # several devices on one host: adb would refuse, and a guess could land on the wrong one
+    [[ $(adb devices | gawk 'NR > 1 && $2 == "device"' | wc -l) -eq 1 ]] || fail "more than one device: --serial S or ANDROID_SERIAL"
+  fi
+  local adbc=(adb ${ser:+-s "$ser"}) pid t0 t
+  mkdir -p "$out"; : > "$out/samples.tsv"
+  { echo "package	$pkg"; echo "serial	${ser:-default}"; echo "every_s	$every"; echo "secs	$secs"; echo "date	$(date -Is)"
+    echo "device	$("${adbc[@]}" shell getprop ro.product.model | tr -d '\r') android $("${adbc[@]}" shell getprop ro.build.version.release | tr -d '\r')"; } > "$out/meta.txt"
+  t0=$SECONDS
+  while :; do
+    t=$((SECONDS - t0))
+    pid=$("${adbc[@]}" shell pidof "$pkg" | tr -d '\r' | gawk '{ print $1 }')
+    [[ -n $pid ]] || fail "$pkg is not running (no pid at t=${t}s)"
+    "${adbc[@]}" shell dumpsys meminfo "$pkg" | parse "$t" "$pid" >> "$out/samples.tsv" || fail "no TOTAL PSS in the meminfo of $pkg at t=${t}s (other Android version?)"
+    (( SECONDS - t0 >= secs )) && break  # the last sample is the first one past N (a dumpsys takes about 1 s)
+    sleep "$every"
+  done
+  echo "heaptide android: $(gawk -F'\t' '$3 == "total"' "$out/samples.tsv" | wc -l) samples of $pkg over $((SECONDS - t0)) s -> $out/samples.tsv" >&2
+  summary "$out"
+}
+
+# last value and growth of each metric in two runs
+android_diff() {
+  [[ -s ${1:-}/samples.tsv && -s ${2:-}/samples.tsv ]] || fail "android-diff DIR_A DIR_B: both need a samples.tsv"
+  gawk -F'\t' -v OFS='\t' 'FNR == 1 { f++ } { if (!(f SUBSEP $3 in first)) first[f, $3] = $4; last[f, $3] = $4; if (f == 1 && !($3 in seen)) { seen[$3] = 1; order[++n] = $3 } }
+    END { printf "%-14s %9s %9s %9s %10s %10s\n", "metric", "A_last", "B_last", "B-A", "A_growth", "B_growth"
+          for (i = 1; i <= n; i++) { m = order[i]; printf "%-14s %9d %9d %+9d %+10d %+10d\n", m, last[1, m], last[2, m], last[2, m] - last[1, m], last[1, m] - first[1, m], last[2, m] - first[2, m] } }' "$1/samples.tsv" "$2/samples.tsv"
+}
+
+case "${1:-}" in
+  android) shift; android "$@" ;;
+  android-diff) shift; android_diff "$@" ;;
+  *) fail "usage: heaptide android PKG ... | heaptide android-diff DIR_A DIR_B" ;;
+esac

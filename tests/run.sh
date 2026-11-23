@@ -683,6 +683,15 @@ else
   has mojo_leak "mojo_leak.mojo:8"
 fi
 
+# heaptide android: a stub adb replays a dumpsys capture of the Fire TV launcher (Android 11, one device, pid 3197)
+mkdir -p "$w/fakeadb"; printf '%s\n' '#!/usr/bin/env bash' 'case "$*" in devices) printf "List of devices attached\nX\tdevice\n" ;; *pidof*) echo 3197 ;;' \
+  '*"dumpsys meminfo"*) cat "$FIXTURE" ;; *getprop*) echo x ;; esac' > "$w/fakeadb/adb"; chmod +x "$w/fakeadb/adb"
+PATH="$PWD/$w/fakeadb:$PATH" FIXTURE="$PWD/tests/android_meminfo.txt" ./heaptide android com.x --secs 0 --out "$w/android" >/dev/null 2>&1 || true
+expect android total_pss_rss "$(gawk -F'\t' '$3 == "total" { print $4 "/" $5 }' "$w/android/samples.tsv")" 62955/144920
+expect android unknown_rss "$(gawk -F'\t' '$3 == "unknown" { print $4 "/" $5 }' "$w/android/samples.tsv")" 0/4656
+expect android metrics "$(wc -l < "$w/android/samples.tsv")" 10
+expect android_diff same_run "$(./heaptide android-diff "$w/android" "$w/android" 2>&1 | gawk '$1 == "total" { print $4 }')" +0
+
 scope=""; (( cpu )) && scope=" (cpu only: GPU checks not run)"
 if (( ${#fails[@]} )); then echo "FAIL ${#fails[@]}/$n ${fails[*]}$scope"; exit 1; fi
 echo "PASS $n/$n$scope"
