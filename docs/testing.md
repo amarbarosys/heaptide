@@ -1,18 +1,18 @@
 # Testing
 
-`tests/run.sh` builds everything and runs 242 CPU checks (and the GPU checks on a ROCm machine) against programs with planted bugs. Where a
+`tests/run.sh` builds everything and runs 300 CPU checks (and 9 GPU checks on a ROCm machine) against programs with planted bugs. Where a
 standard tool can answer the same question, its answer is the oracle: heaptrack for leaked
 allocation counts, LeakSanitizer (`clang -fsanitize=leak`) for the direct/indirect split and
 reachability. The script prints `PASS N/N`, or `FAIL k/N <names>` and exits non-zero.
 
-Last CPU pass: 242/242 on Mojo `1.2.0` (v1.4.0, with the android checks). Last pass with the GPU checks
-(239/239 before the android checks, 2026-11-03): Mojo `1.2.0` with max `26.7.0`; earlier 218/218 on Mojo `1.3.0.dev2026102914` with max `26.8.0.dev2026102914`
+Last CPU pass: 300/300 on Mojo `1.2.0` (v1.5.0). Last pass with the GPU checks: 309/309 on Mojo `1.2.0`,
+ROCm 7.2, RX 7900 XTX (v1.5.0, 2026-11-28); before that 239/239 (2026-11-03) with max `26.7.0`; earlier 218/218 on Mojo `1.3.0.dev2026102914` with max `26.8.0.dev2026102914`
 (keep both on one nightly date). Mojo 1.2.0 stable builds a report that loses `py::` frames at
 `-O3` unless the source avoids `for ... else` (it does since `0ccce85`).
 
 ```
 tests/run.sh                    # everything, GPU included: PASS N/N
-tests/run.sh --cpu              # CPU checks only: PASS 242/242 (cpu only: GPU checks not run)
+tests/run.sh --cpu              # CPU checks only: PASS 300/300 (cpu only: GPU checks not run)
 HEAPTIDE_NO_GPU=1 tests/run.sh  # GPU checks skipped and counted as FAIL
 taskset -c 0 tests/run.sh --cpu # one CPU: the signal and snapshot checks poll, never sleep-guess
 tools/ci-local.sh               # .github/workflows/cpu.yml's steps in ubuntu:24.04, on HEAD: run before a push
@@ -45,6 +45,7 @@ older CPU (it caught a report built for the build machine's CPU) and under WSL2 
 | `c_tls.c` | workers hold the only pointer in a stack slot, in a callee-saved register, and in a thread that blocks every signal | direct 0; LeakSanitizer reports 0 leaks |
 | `examples/demo.c` | the README example | direct 12800, indirect 6400, the exact LEAKS lines the README shows |
 | `examples/demo.c`, report only | no symbolizer (`HEAPTIDE_SYMBOLIZER=/nonexistent`); a `strip -s` copy `demo_s`; a wrapper `llvm-symbolizer` on `PATH` | `nosym_names`: the note says "functions named from the ELF symbol tables, no lines" and the report names `handle_request`, JSON parses; `nosym_offset`: the stripped copy keeps `[demo_s+0x...]` and `llvm-symbolizer --obj=build/demo OFFSET` answers `handle_request`; the `PATH` copy is the one used |
+| `c_dynsym.c` | a `strip -s` shared library whose exported `dyn_lose` loses 10 x 2000 B | `nosym_dynsym`: with no symbolizer the leaked stack ends in `dyn_lose`, named from `.dynsym` (before: `[libdynsym.so+0x1124]`) |
 | `c_interior.c` | a block held only by a pointer 16 B in; a leaked block whose child is held at +8 | direct 32, indirect 64, same as LSan |
 | `c_realloc.c` | a realloc that fails, then the block is lost | direct 12345 at `c_realloc.c:3` |
 | `c_peak.c` | one allocation still in its thread's batch at exit | PEAK 12345 at `c_peak.c:3` |
@@ -65,7 +66,7 @@ older CPU (it caught a report built for the build machine's CPU) and under WSL2 
 | `c_diff.c` | base: 10 x 1000 B lost at `lose_a`, a 1 MiB peak at `buffer`; `-DEXTRA`: also 10 x 500 B at `lose_b`, a 4 MiB peak, `lose_a` one line lower | `heaptide diff`: NEW `lose_b`, GROWN `buffer` 1.0 -> 4.0 MiB, `lose_a` not listed, exit 1; a run against itself prints nothing, exit 0; `--fail-on none` exit 0; `--json` groups; with no symbolizer (`diff_nosym_names`): NEW `lose_b`, no `lose_a`, exit 1; `diff_nosym_warn`: the unnamed-frames warning is printed exactly when the NEW dir's `--sites` file still holds a `+0x` frame; `diff_stripped_warns`: the same diff on `strip -s` copies of both binaries still warns |
 | `cpp_rocr.cpp` | three blocks shaped like the ROCm runtime's one-time allocations (an `AqlQueue` ring, two lost in `__add_to_environ` under `rocprofiler_register`), plus a malloc in a callback run by a function named `hipLaunchHostFunc` and a program-side `__add_to_environ` | the default list drops the 3 (`suppressed ... in 3 blocks`, JSON `suppressed_blocks` 3), the 2 stay; `--no-default-supp` or a missing list file brings all 5 back |
 | symbolizer env | a stand-in `llvm-symbolizer` that records its environment, run with `DEBUGINFOD_URLS` set | it never sees the variable (the report fetched debug files itself; with it set a ROCm report waited 90 s) |
-| `c_attach.c` | started without heaptide, allows ptrace (`PR_SET_PTRACER_ANY`); once attached: 20 x 256 B into a table reachable only through a block from before attach, 20 x 1000 B lost at `lose_after` | `heaptide attach` exits 0, the program exits 0; leaks at `lose_after`; the attached GROWTH line (the `n/a (attached` form or the verdict form ending `(attached: whole glibc heap, mallinfo2)`) and JSON `growth` `attached` or a verdict, the table entries `held by: memory from before attach` and not in LEAKS (without the pre-attach roots: 24120 B direct); attach to a process that does not allow ptrace: exit 2 with the Yama hint; built `-z relro,-z now`: the page holding `malloc`'s GOT slot is `r--p` again after attach |
+| `c_attach.c` | started without heaptide, allows ptrace (`PR_SET_PTRACER_ANY`); once attached: 20 x 256 B into a table reachable only through a block from before attach, 20 x 1000 B lost at `lose_after` | `heaptide attach` exits 0, the program exits 0; leaks at `lose_after`; a GROWTH verdict ending `(attached: whole glibc heap, mallinfo2)` and JSON `growth` a verdict (PASS, FAIL or too short), the table entries `held by: memory from before attach` and not in LEAKS (without the pre-attach roots: 24120 B direct); attach to a process that does not allow ptrace: exit 2 with the Yama hint; built `-z relro,-z now`: the page holding `malloc`'s GOT slot is `r--p` again after attach |
 | `c_detach.c` | started without heaptide; once its own `malloc` GOT slot is heaptide's: 20 x 1000 B lost at `lose_before`; once the slot holds libc's `malloc` again: 20 x 1000 B lost at `lose_after`. Built `-z relro,-z now` | `heaptide detach` exits 0, the program exits 0 (it saw its slot return to libc); the GOT page is `r--p` after detach; `lose_before` in LEAKS, `lose_after` nowhere; no report at its exit |
 | `c_ownmalloc.c` | exports its own `malloc`/`free` (tagged header over libc; `free` aborts on an untagged block), as Chromium and jemalloc builds do; 200 blocks from before attach freed after it, 200 `strdup` calls after it | attached, the program exits 0 (before the fix: `BAD FREE`, abort); `strdup` sites reported |
 | `c_ownlock.c` | exports malloc/free under one error-checking lock and maps large blocks with `mmap` + `madvise` while holding it (as PartitionAlloc does); 64 TLS keys; threads started after heaptide arrives | attached and under `run`, the program exits 0 (before the fix: exit 7, malloc re-entered under its own lock: a thread's first unwind allocated through it) |
@@ -101,6 +102,45 @@ Two paths were also tested by removing them, to show the check can fail:
   thread's DTV, 304 B per thread).
 - The `/proc` stack-pointer fallback for threads that block every signal: without it, `c_tls`
   reports 1024 B direct and scans 3 of 4 threads.
+- Pinned host blocks read in the scan: with that part of the shim reverted, `c_hostscan` reports
+  38364 B direct and 0 indirect (the 1000 B a held host buffer points at and the 500 B behind a lost
+  one count as direct); with it, 36864 and 500.
+
+## Shim and launcher checks (`tests/t_shim.sh`, `tests/t_cli.sh`)
+
+`tests/run.sh` sources every `tests/t_*.sh` at its end; each also runs alone (`bash tests/t_shim.sh
+[--cpu]`, `bash tests/t_cli.sh`) with its own `PASS n/n` line.
+
+| check | what it proves |
+|---|---|
+| `stack_same` | `c_deep.c` (a 50-frame chain, a 20-deep self-recursion, leaks of 100, 200, 300 and 1000 B): sites and folded stacks are byte-identical under the shim and one built with `-DHT_OLD_STACK` |
+| `c_hostscan direct` | a fake `libamdhip64` (`hostmock.c`): a reached pinned host buffer is read, an unreached host buffer and a lost device block are direct leaks: 4096 + 32768 B |
+| `c_hostscan indirect` | the block only a lost host buffer points at is an indirect leak: 500 B |
+| `hip_host` | `hip_host.hip` on the real runtime, the same plant: LEAKS name the lost pinned buffer (4096 B, line 13), the lost device block (32768 B, line 17) and the 500 B behind the buffer as indirect (line 14), not the held ones |
+| `c_argsleep direct` | a thread asleep in a raw `read` holds the only pointer to 1 MiB in rsi: the snapshot scans the six argument registers from `/proc/self/task/TID/syscall`: 0 B |
+| `c_argsleep slept` | that snapshot did not end the sleep early (exit 0) |
+| `c_attheap bit10` | an attached `.bin` header has flag bit 10 (1024) |
+| `c_attheap first_sample` | `c_attheap` held 8 MiB before attach: the first sample is at least 8000000 B |
+| `c_attheap flat` | it replaced blocks for 1.5 s: max - min of the live column is under 1 MiB |
+| `c_attheap growth_pass` | the report judges that attached run: `GROWTH  PASS ... (attached: whole glibc heap, mallinfo2)`, exit 0 under `--fail-on growth` |
+| `c_oom snapshot` | `c_oom` at 90% of `HEAPTIDE_MEM_LIMIT=268435456`: a `snapshot pid=` line within 10 s, no `--snapshot-every` |
+| `c_oom lose` | a copy of that directory reports `lose` with direct 655360 |
+| `c_oom child_oom_adj` | the snapshot child's `oom_score_adj` reads 1000 |
+| `c_oom off` | `HEAPTIDE_SNAPSHOT_AT=0`: no snapshot in 4 s |
+| `killsnap` | SIGKILL after a `--snapshot-every` snapshot: `DIR/last-snapshot` keeps its leak scan (`lose_ks` 40960 B direct), `DIR` still reports ENDED, no table left |
+| `stop_int_ignored` | the control: a shell's `&` job ignores SIGINT |
+| `stop_term` | `heaptide stop`: SIGTERM ends the server, exit 0, its report names `lose_srv` 40960 B |
+| `stop_deaf` | a server that ignores SIGTERM: exit 1, SIGKILL after `--grace 1`, `DIR/last-snapshot` names `lose_srv` 40960 B |
+| `stop_none` | `stop` on a DIR with no live process exits 2 |
+| `soak_grow` | `heaptide soak DIR --secs 1` on a growing server: a GROWN line naming `lose_grow`, exit 1 |
+| `soak_flat` | the same on a flat server: no line, exit 0 |
+| `flag_depth` | `--depth N` exports `HEAPTIDE_DEPTH`, rejects 0, 64 and `x`; `--depth 2` cuts the folded stacks to 2 frames |
+| `flag_snapat` | `--snapshot-at LIST` exports `HEAPTIDE_SNAPSHOT_AT`, rejects 120, `x` and `50,` |
+| `split_debug` | `heaptide split-debug`: no `.debug_info` left, a `.gnu_debuglink`, smaller, and the report still names `lose c_leak.c:3` |
+
+Outside the suite, on the merged tree: `systemd-run --user --scope -p MemoryMax=256M -p MemorySwapMax=0
+./heaptide run --out .work/oom -- build/c_oom grow` was OOM-killed (exit 137) after the 85% and 95%
+snapshots; `heaptide report .work/oom/last-snapshot` named `lose c_oom.c:10` with 655360 B direct.
 
 ## Benchmark
 

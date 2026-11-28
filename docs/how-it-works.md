@@ -304,7 +304,12 @@ debug file by build-id: from elfutils' cache (`~/.cache/debuginfod_client/<id>/d
 with gdb), or fetched with curl from the first `DEBUGINFOD_URLS` server and cached there. ROCm's
 llvm-symbolizer is built without debuginfod, so the report does this itself, and runs the symbolizer with
 `DEBUGINFOD_URLS` unset: a symbolizer that has debuginfod asked the server again for every module without debug info on
-every run (a ROCm program: 90 s of network waits for 0.2 s of work). A site is the first
+every run (a ROCm program: 90 s of network waits for 0.2 s of work). A frame the symbolizer
+answers `??` for, or every frame when neither llvm-symbolizer nor addr2line is found, is named from
+the module's own ELF symbol table (`.symtab`, else `.dynsym`, read by seek, tables over 256 MB
+skipped): the `STT_FUNC` symbol whose `[value, value + size)` holds the address, else
+`[module+0xoffset]`, never the nearest symbol below. A JIT page (anonymous or memfd) is looked up in
+the perf map first. A site is the first
 two frames plus the first frame in the user's own source: a path outside `/usr`, `/opt` and
 `.venv`, or, without debug info, a frame in the executable.
 

@@ -36,6 +36,10 @@ heaptide report DIR [--json] [--top N] [--per N] [--supp FILE] [--no-default-sup
 | Machine-readable report, one object per process | `heaptide report DIR --json` | x86-64 Linux |
 | Budget gate: exit 1 on growth over a MiB limit | `heaptide report DIR --fail-on growth --growth-limit 16` | x86-64 Linux |
 | Compare two runs, exit 1 on a new leak site | `heaptide diff BASE NEW --fail-on new` | x86-64 Linux |
+| Leak verdict for a process that never ends (two snapshots, then diff) | `heaptide soak DIR --secs 60` | x86-64 Linux |
+| End a server with a leak scan: snapshot, SIGTERM, SIGKILL after a grace | `heaptide stop DIR --grace 30` | x86-64 Linux |
+| A leak-scanned snapshot before the OOM killer (85% and 95% of the limit by default) | `heaptide run --snapshot-at 85,95 -- ./prog` | x86-64 Linux, a cgroup v2 memory limit |
+| Debug info out of the binary, lines kept in the report | `heaptide split-debug BIN` | ELF, objcopy or llvm-objcopy |
 | Folded stacks for speedscope, flamegraph.pl or inferno | `heaptide report DIR --folded leaked` | x86-64 Linux |
 | Interactive flame graph in one offline HTML file ([details](#every-call-path-at-once-heaptide-flame)) | `heaptide flame DIR --open` | Any browser; file made on x86-64 Linux |
 | GPU memory: HIP, Mojo GPU and pinned host buffers ([details](#gpu-and-python-need-one-flag-each)) | `heaptide run --gpu -- ./prog` | AMD ROCm/HIP, tested on gfx1100 |
@@ -262,13 +266,13 @@ Every subcommand and flag: [docs/api.md](docs/api.md).
 
 ## Every claim above has a check
 
-`tests/run.sh` runs 242 checks on a machine without a GPU, and the GPU ones on ROCm, against planted bugs, with heaptrack and LeakSanitizer as oracles:
+`tests/run.sh` runs 300 checks on a machine without a GPU, and 309 with the GPU ones on ROCm, against planted bugs, with heaptrack and LeakSanitizer as oracles:
 exact leak bytes, file:line, the direct/indirect split, mmap regions, blocks held only by a
 thread's stack or register, interior pointers, fork, reserve-then-commit mappings, growth after a
 long setup, Python lines, HIP and Mojo GPU leaks, Mojo's CPU heap, who holds reachable memory, ASan
 programs, attaching to a running process, `diff`, the GPU timeline and Python frames in native
-stacks, and the Android sampler against a replayed `dumpsys` capture. `tests/run.sh --cpu` runs the
-242 that need no GPU; CI runs those on Ubuntu 24.04 for every push.
+stacks, the Android sampler against a replayed `dumpsys` capture, `stop`, `soak`, the near-limit
+snapshot and names without a symbolizer. `tests/run.sh --cpu` runs the 300 that need no GPU; CI runs those on Ubuntu 24.04 for every push.
 [docs/testing.md](docs/testing.md) lists them.
 
 ## For coding agents
@@ -302,6 +306,10 @@ Claude Code: `~/.claude/skills/heaptide` or a project's `.claude/skills/heaptide
 - After SIGKILL or the OOM killer the report has no leak scan (see above); `--snapshot-every` still
   gives full snapshots before the end, and the last one is kept in `DIR/last-snapshot` with its leak scan
   (`heaptide report DIR/last-snapshot`; `DIR` itself still reports the process as ended without one).
+  Without `--snapshot-every` the shim takes a snapshot itself when memory use first crosses 85% and 95%
+  of the limit (the tightest cgroup v2 `memory.max`, or `HEAPTIDE_MEM_LIMIT` bytes; `--snapshot-at LIST`
+  changes the percents, `0` turns it off), and the snapshot child is the OOM killer's first pick: under
+  `MemoryMax=256M` a growing `tests/c_oom.c` was killed (exit 137) and `DIR/last-snapshot` named its leak.
   A stack overflow writes a report in any thread: each gets a 64 KiB
   signal stack when it starts (mapped but untouched until a crash), unmapped when it exits.
 - A forked child treats the parent's blocks as reachable roots, so it reports only its own leaks
@@ -347,9 +355,14 @@ Claude Code: `~/.claude/skills/heaptide` or a project's `.claude/skills/heaptide
   Mojo's heap stays invisible when attached
   (its allocator switch only works before the first allocation). Under Yama `ptrace_scope` 1 it
   needs `sudo`, or a process that called `prctl(PR_SET_PTRACER, ...)`; `heaptide snapshot DIR`
-  then works as for `run`. An attached report has no GROWTH verdict (`GROWTH n/a`, JSON
-  `"growth":"attached"`): live bytes count from 0 at attach and climb as the program replaces
-  older objects, a ramp that read as FAIL on an idle plasmashell. Snapshot twice and `diff` instead.
+  then works as for `run`. Bytes tracked since attach start at 0 and climb as the program replaces
+  older objects, a ramp that read as FAIL on an idle plasmashell, so when the program's `malloc` is
+  glibc's the samples hold glibc's whole heap (`mallinfo2`) plus the tracked mmap and host bytes, and
+  GROWTH is judged on that (`GROWTH  PASS ... (attached: whole glibc heap, mallinfo2)`, JSON
+  `"growth_basis":"mallinfo2"`): a program holding 8 MiB from before attach that only replaces blocks
+  reads PASS (`tests/c_attheap.c`). On its own allocator there is no verdict (`GROWTH n/a`, JSON
+  `"growth":"attached"`): `heaptide soak DIR --secs N` takes two snapshots N seconds apart and diffs
+  them, exit 1 on a GROWN site.
   Chromium-based browsers export their own `malloc` (PartitionAlloc), which heaptide forwards to,
   but their own C++ calls it directly, so only shared libraries' allocations are seen. Before
   v0.1.5 an attached Vivaldi could hang minutes later: a thread's first stack capture inside the
@@ -390,7 +403,7 @@ Claude Code: `~/.claude/skills/heaptide` or a project's `.claude/skills/heaptide
 - An ASan build works when ASan's runtime is shared (gcc's default, clang `-shared-libsan`): both
   run, heaptide sees every block. clang's default links ASan into the program, whose own `malloc`
   then wins over any preload: heaptide warns and sees nothing.
-- Stripped system libraries: their exported functions are named from `.dynsym`, also where the symbolizer answers `??`.
+- Stripped system libraries: their exported functions are named from `.dynsym`, with or without a symbolizer (`tests/c_dynsym.c`).
   Their other functions show as `[module+0xoffset]` frames (the offset inside the library, stable per build) unless their debug file is in elfutils'
   cache or `DEBUGINFOD_URLS` is set (then fetched once by build-id; libpython is 33 MB).
 - Linux x86-64 only. GPU paths tested on one machine (Arch Linux, kernel 7.2, glibc 2.44,
