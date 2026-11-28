@@ -310,7 +310,9 @@ Claude Code: `~/.claude/skills/heaptide` or a project's `.claude/skills/heaptide
 - Private writable memfd mappings (Qt's JavaScript heap, other VM and JIT heaps) are scanned as
   roots. Before v0.1.5 a QML program holding 2,000 strings showed 968,572 B of false leaks in a
   snapshot; now 192 B. A stack frame in JIT code (in a memfd) reads `[jit QtQml]`, named by its
-  runtime.
+  runtime, unless the JIT writes a perf map: then the frame gets the map's own function name (read from
+  `DIR/perf.<pid>.map`, which `--py` writes, or from the live `/tmp/perf-<pid>.map` on the same machine; anonymous
+  and memfd pages alike). Proven with a hand-made JIT page (`tests/c_jitmap.c`), not with V8 or LuaJIT themselves.
 - Servers such as an image-generation server: start from launch with `run --gpu --py --gpu-timeline all`, take
   `heaptide snapshot DIR --label NAME` around a job, compare with `heaptide diff`, and stop with SIGTERM.
   A shell script's `&` starts its job with SIGINT ignored, so `kill -INT` does nothing and the
@@ -343,8 +345,9 @@ Claude Code: `~/.claude/skills/heaptide` or a project's `.claude/skills/heaptide
 - `heaptide diff BASE NEW` compares two report dirs site by site, matched by their function chain
   without line numbers (a change that only moves code keeps its sites): NEW leak sites, GROWN
   (direct or peak up by more than 64 KiB and 10%, a new big peak site included), GONE, SHRUNK.
-  Without llvm-symbolizer the report names frames through GNU `addr2line` (`report/addr2sym.sh`); with neither, frames are `[module+offset]`, which moves with every build: `diff` warns
-  and is then only meaningful between identical binaries. It fails (exit 1) on NEW by default, on NEW or GROWN with `--fail-on grown`: a CI gate. Only the
+  Without llvm-symbolizer the report names frames through GNU `addr2line` (`report/addr2sym.sh`); with neither, from the
+  ELF symbol tables (mangled names, no lines), so `diff` works with no LLVM and no binutils. A stripped static function has
+  no name anywhere: its frame stays `[module+offset]`, which moves with every build, and `diff` warns while such a frame is in NEW. It fails (exit 1) on NEW by default, on NEW or GROWN with `--fail-on grown`: a CI gate. Only the
   sites compared are every leak and every site whose peak passed 64 KiB, whatever `--top` is.
 - Mojo programs: a GPU or host block's site names the Mojo function that made it, with or without debug info. The report asks
   `llvm-symbolizer --inlines` and shows the outermost frame that sits in your own source file, and the helpers inlined into it
@@ -369,7 +372,8 @@ Claude Code: `~/.claude/skills/heaptide` or a project's `.claude/skills/heaptide
 - An ASan build works when ASan's runtime is shared (gcc's default, clang `-shared-libsan`): both
   run, heaptide sees every block. clang's default links ASan into the program, whose own `malloc`
   then wins over any preload: heaptide warns and sees nothing.
-- Stripped system libraries show as `[module+0xoffset]` frames (the offset inside the library, stable per build) unless their debug file is in elfutils'
+- Stripped system libraries: their exported functions are named from `.dynsym`, also where the symbolizer answers `??`.
+  Their other functions show as `[module+0xoffset]` frames (the offset inside the library, stable per build) unless their debug file is in elfutils'
   cache or `DEBUGINFOD_URLS` is set (then fetched once by build-id; libpython is 33 MB).
 - Linux x86-64 only. GPU paths tested on one machine (Arch Linux, kernel 7.2, glibc 2.44,
   ROCm 7.2, RX 7900 XTX); CPU paths also on Ubuntu 24.04 (glibc 2.39), an older Intel laptop
