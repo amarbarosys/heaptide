@@ -87,6 +87,32 @@ case "${1:-}" in
           grep -q '^\$3 = (void \*) 0x[1-9a-f]' <<<"$r" || { echo "FAIL heaptide: attach to $2 failed (Yama ptrace_scope $(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo ?): run it with sudo, or as the process's parent)" >&2
             grep -iE 'ptrace|denied|error|No symbol' <<<"$r" | head -3 >&2; exit 2; }
           echo "heaptide: attached to $2; heaptide snapshot $o, or the report at its exit" >&2; exit 0 ;;
+  stop) use="FAIL heaptide: stop DIR [--grace S]"; [[ -d ${2:-} ]] || { echo "$use" >&2; exit 2; }
+        d=$2; g=30; shift 2
+        if (( $# )); then [[ $# == 2 && $1 == --grace && $2 =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "$use" >&2; exit 2; }; g=$2; fi
+        out=$(readlink -f "$d"); live=()
+        for f in /dev/shm/heaptide."$(id -u)".*; do  # the live processes whose table names DIR (DIR is a line of its own in the header)
+          [[ -f $f ]] || continue; kill -0 "${f##*.}" 2>/dev/null || continue
+          h=$(head -c 8192 "$f" | tr '\0' '\n'); ! grep -qxF -- "$out" <<<"$h" || live+=("${f##*.}")
+        done
+        (( ${#live[@]} )) || { echo "FAIL heaptide: stop: no live process traced into $d" >&2; exit 2; }
+        "$here/heaptide" snapshot "$d" || echo "heaptide: warning: no snapshot taken before the stop" >&2  # the safety net for a SIGKILL
+        r=$(cat "$d/root" 2>/dev/null || true)
+        for p in "${live[@]}"; do [[ $p == "$r" ]] || kill -TERM "$p" 2>/dev/null || true; done
+        for p in "${live[@]}"; do [[ $p != "$r" ]] || kill -TERM "$p" 2>/dev/null || true; done  # the root last
+        left=("${live[@]}"); n=$(awk -v s="$g" 'BEGIN { print int(s * 10) }')
+        for ((i = 0; ; i++)); do
+          alive=(); for p in "${left[@]}"; do ! kill -0 "$p" 2>/dev/null || alive+=("$p"); done; left=("${alive[@]}")
+          (( ${#left[@]} && i < n )) || break; sleep 0.1
+        done
+        killed=${#left[@]}
+        if (( killed )); then
+          kill -KILL "${left[@]}" 2>/dev/null || true
+          for ((i = 0; i < 50; i++)); do alive=0; for p in "${left[@]}"; do ! kill -0 "$p" 2>/dev/null || alive=1; done; (( alive )) || break; sleep 0.1; done
+        fi
+        recover "$d"
+        if (( killed )); then echo "heaptide: $killed processes needed SIGKILL: no leak scan at the end; the snapshot taken at stop is in $d/last-snapshot" >&2; exit 1; fi
+        echo "heaptide: stopped; report with: heaptide report $d" >&2; exit 0 ;;
   android|android-diff) exec "$here/scripts/heaptide-android" "$@" ;;  # an Android package's memory over time, no root
   run) shift ;;
   *) echo "usage: heaptide run [--gpu] [--py] [--py-depth N] [--every MS] [--snapshot-every S] [--gpu-timeline PARTS] [--no-children | --only NAME[,NAME]] [--out DIR] -- CMD... | heaptide report DIR [--json] [--top N] | heaptide snapshot DIR [--label NAME] | heaptide diff BASE NEW [--fail-on new|grown|none] | heaptide attach PID [--out DIR] | heaptide detach DIR | heaptide flame DIR [-o OUT.html] [--open]" >&2; exit 2 ;;

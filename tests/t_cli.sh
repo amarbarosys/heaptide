@@ -14,7 +14,7 @@
 #   split_debug      heaptide split-debug: no .debug_info left, smaller, the report still names the line
 if ! declare -F expect >/dev/null; then set -euo pipefail; cd "$(dirname "$0")/.."; here=$PWD; cpu=0; [[ ${1:-} == --cpu ]] && cpu=1; w=.work/tests-cli; rm -rf "$w"; mkdir -p "$w"; ./build.sh >/dev/null; eval "$(sed -n '/^grepq() /p; /^fails=() n=0$/,/^$/p' tests/run.sh)"; alone=1; fi
 
-for t in c_killsnap; do cc -O0 -g -o "build/$t" "tests/$t.c"; done
+for t in c_killsnap c_srv; do cc -O0 -g -o "build/$t" "tests/$t.c"; done
 cc -O0 -g -o build/demo examples/demo.c
 cli_pat="^$PWD/build/c_(srv|killsnap)( |$)"
 # cli_clean: no test server outlives its check; the wrapper is reaped and its tables recovered
@@ -45,6 +45,44 @@ expect killsnap snapshot_ended "$(grep -c 'ENDED WITHOUT A REPORT' "$w/cli_ks.sn
 expect killsnap dir_ended "$(grep -c 'ENDED WITHOUT A REPORT' "$w/cli_ks.all.txt" || true)" 1
 expect killsnap table_left "$(ls /dev/shm/heaptide."$(id -u)"."${kp:-0}" 2>/dev/null | wc -l)" 0
 cli_clean
+
+# stop_int_ignored: the control; kill -INT does nothing to a job a shell started with "&"
+cli_srv cli_int; d=$w/cli_int
+[[ -z $sp ]] || kill -INT "$sp" 2>/dev/null || true
+alive=1; [[ -n $sp ]] && waitfor 1 cli_gone "$sp" && alive=0
+expect stop_int_ignored alive "$alive" 1
+cli_clean "$d"
+
+# stop_term: SIGTERM, root last, the report names the leak
+cli_srv cli_term; d=$w/cli_term; rc=0
+./heaptide stop "$d" > "$w/cli_term.stop" 2>&1 || rc=$?
+expect stop_term exit "$rc" 0
+expect stop_term server_gone "$(if [[ -n $sp ]] && cli_gone "$sp"; then echo 1; else echo 0; fi)" 1
+cli_reap
+./heaptide report "$d" > "$w/cli_term.txt" 2>&1 || true
+# c_srv's 40 KiB leak is under the report's QUIET line while the shell holds the most stacks: the JSON lists every process
+./heaptide report "$d" --fail-on none --json > "$w/cli_term.json" 2>/dev/null || true
+expect stop_term lose_srv_direct "$(grep -c '"exe":"[^"]*/c_srv","cmdline":"[^"]*","root":false,"direct":40960,.*lose_srv' "$w/cli_term.json" || true)" 1
+expect stop_term ended "$(grep -c 'ENDED WITHOUT A REPORT' "$w/cli_term.txt" || true)" 0
+expect stop_term message "$(grep -c 'heaptide: stopped; report with: heaptide report' "$w/cli_term.stop" || true)" 1
+cli_clean "$d"
+
+# stop_deaf: SIGTERM ignored; SIGKILL after the grace, the snapshot taken at stop survives
+cli_srv cli_deaf deaf; d=$w/cli_deaf; rc=0
+./heaptide stop "$d" --grace 1 > "$w/cli_deaf.stop" 2>&1 || rc=$?
+expect stop_deaf exit "$rc" 1
+expect stop_deaf names_last_snapshot "$(( $(grep -cF "$d/last-snapshot" "$w/cli_deaf.stop" || true) > 0 ))" 1
+expect stop_deaf server_gone "$(if [[ -n $sp ]] && cli_gone "$sp"; then echo 1; else echo 0; fi)" 1
+cli_reap
+./heaptide report "$d/last-snapshot" > "$w/cli_deaf.txt" 2>&1 || true
+expect stop_deaf lose_srv_direct "$(grep -cE 'direct 40960,.*lose_srv' "$w/cli_deaf.txt" || true)" 1
+cli_clean "$d"
+
+# stop_none: nothing alive in DIR
+mkdir -p "$w/cli_none"; rc=0
+./heaptide stop "$w/cli_none" > "$w/cli_none.stop" 2>&1 || rc=$?
+expect stop_none exit "$rc" 2
+expect stop_none message "$(grep -c "no live process" "$w/cli_none.stop" || true)" 1
 
 cli_clean
 if [[ -n ${alone:-} ]]; then
