@@ -720,6 +720,46 @@ static volatile sig_atomic_t got_sig, py_wait, py_pending;
 static void on_term(int sig) { if (py_wait) py_pending = sig; else got_sig = sig; }
 static int done;
 static volatile int finished;  // the final report is written
+static atomic_flag reporting;  // a report is being written (defined again with report())
+static pid_t own_pid;  // this process: a vfork child shares our memory but not our pid
+__attribute__((noreturn)) static void xexit(int c) { for (;;) syscall(SYS_exit_group, c); }  // the shim's own exits never take the _exit hook below
+// A shell may set a stop signal back to the default after our constructor armed it (dash does for SIGTERM
+// at start-up, in setinteractive). Our handler reports and then dies of the signal, which is the default
+// action plus a report, so a request for SIG_DFL on HUP/INT/TERM keeps our handler, and the program reads
+// SIG_DFL back. Not applied before the shim is ready, after the final report, or after a detach.
+static int stop_sig(int s) { return ready && !done && (s == SIGHUP || s == SIGINT || s == SIGTERM); }
+static int raw_sigaction(int s, const struct sigaction *a, struct sigaction *o) {
+  static int (*real)(int, const struct sigaction *, struct sigaction *);
+  if (!real) real = next("sigaction");
+  return real(s, a, o);
+}
+HOOK int sigaction(int s, const struct sigaction *a, struct sigaction *o) {
+  struct sigaction n;
+  if (a && stop_sig(s) && !(a->sa_flags & SA_SIGINFO) && a->sa_handler == SIG_DFL) n = *a, n.sa_handler = on_term, n.sa_flags |= SA_RESTART, a = &n;
+  int r = raw_sigaction(s, a, o);
+  if (o && !r && !(o->sa_flags & SA_SIGINFO) && o->sa_handler == on_term) o->sa_handler = SIG_DFL, o->sa_flags &= ~SA_RESTART;
+  return r;
+}
+HOOK sighandler_t signal(int s, sighandler_t h) {
+  static sighandler_t (*real)(int, sighandler_t);
+  if (!real) real = next("signal");
+  sighandler_t r = real(s, stop_sig(s) && h == SIG_DFL ? on_term : h);
+  return r == on_term ? SIG_DFL : r;
+}
+// A program that leaves through _exit() (dash does, so a shell root) skips atexit and so our final report:
+// write it here. report() waits for its lock, so a report the sampler has begun finishes first; a handler
+// that calls _exit on the thread holding the lock cannot wait for itself, so the wait is bounded.
+static void exit_report(void) {
+  if (!ready || done || getpid() != own_pid) return;
+  struct timespec ms = {0, 1000000};
+  int i = 0;
+  while (i++ < 3000 && atomic_flag_test_and_set(&reporting)) nanosleep(&ms, 0);
+  if (i > 3000) return;
+  atomic_flag_clear(&reporting);
+  report(1);
+}
+HOOK void _exit(int c) { exit_report(); xexit(c); }
+HOOK void _Exit(int c) { exit_report(); xexit(c); }
 // SEGV/BUS/FPE/ILL/ABRT: the sampler writes the report and kills the process with the signal;
 // if it cannot within 10 s (crash in the shim, heap too broken), die as before. Best effort.
 static char alt[1 << 16];  // the main thread's signal stack: a stack overflow still gets a report
@@ -1423,7 +1463,7 @@ static void report(int final) {
   if (ndropped) dprintf(2, "heaptide: WARN pid=%d stack table full: %lu allocations on new stacks merged into one unnamed site the report leaves out\n", pid, (unsigned long)ndropped);
   if (!final && !child) {  // the snapshot fork
     if (snap_hold_ms) nanosleep(&(struct timespec){snap_hold_ms / 1000, (long)(snap_hold_ms % 1000) * 1000000}, 0);
-    _exit(0);
+    xexit(0);
   }
   finished = final;
   unvm(segs, 4096 * 16); unvm(all, (total + 1) * 8); unvm(mmv, (nmm + nd + 1) * 16);
@@ -1435,7 +1475,7 @@ static void report(int final) {
 nomem:  // out of memory or address space: say so rather than write a report missing blocks
   released = 1;
   dprintf(2, "heaptide: FAIL report: out of memory (ulimit -v?), nothing written\n");
-  if (!final && !child) _exit(1);
+  if (!final && !child) xexit(1);
   guard = g;
   atomic_flag_clear(&reporting);
 }
@@ -1454,7 +1494,7 @@ static void detach(void) {
   undo = 1; dl_iterate_phdr(patch_cb, me.dli_fbase);
   struct sigaction sa;
   for (int s = 1; s < 32; s++)
-    if (!sigaction(s, 0, &sa) && (sa.sa_handler == on_term || sa.sa_sigaction == on_crash)) signal(s, SIG_DFL);
+    if (!raw_sigaction(s, 0, &sa) && (sa.sa_handler == on_term || sa.sa_sigaction == on_crash)) signal(s, SIG_DFL);
   // The tables go back to the kernel but stay mapped (they read as zeros): a thread that was inside a
   // hook when the flags flipped finishes on empty tables rather than faulting.
   for (int i = 0; i < SHARDS * 2; i++) {
@@ -1734,6 +1774,7 @@ static void fork_unlock(void) {
 static void forked(void) {
   memset(unw_in, 0, sizeof unw_in);  // a thread caught between its two counts is gone in the child
   fork_unlock();
+  own_pid = getpid();
   is_root = 0;
   if (nochild) done = 1, ready = 0;  // --no-children: not traced from here, no report
   if (done) return;  // after the final report or a detach: nothing to restart
@@ -1769,14 +1810,14 @@ static int listed(const char *l, const char *n) {  // n is an item of the comma 
 static void postmortem(const char *path) {
   shm_hdr h;
   int fd = open(path, O_RDWR | O_CLOEXEC);
-  if (fd < 0 || pread(fd, &h, 64, 0) != 64 || h.magic != 0x4544495450414548ULL) { if (fd >= 0) close(fd); _exit(2); }
+  if (fd < 0 || pread(fd, &h, 64, 0) != 64 || h.magic != 0x4544495450414548ULL) { if (fd >= 0) close(fd); xexit(2); }
   maxstacks = h.maxstacks; ips_cap = h.ips_cap;
-  if (!shm_map(fd) || !(mm = cold((size_t)sizeof(map_t) << 20)) || !(rs = cold((size_t)sizeof(map_t) << 20)) || !(dn = cold((size_t)sizeof(map_t) << 20))) _exit(2);
+  if (!shm_map(fd) || !(mm = cold((size_t)sizeof(map_t) << 20)) || !(rs = cold((size_t)sizeof(map_t) << 20)) || !(dn = cold((size_t)sizeof(map_t) << 20))) xexit(2);
   snprintf(shm_path, sizeof shm_path, "%s", path);
   pm_pid = H->pid; every_ms = H->every_ms; is_root = H->flags & 1; attached = !!(H->flags & 2); heap_mode = !!(H->flags & 4);
   snprintf(outdir, sizeof outdir, "%s", H->out);
   report(1);
-  _exit(0);
+  xexit(0);
 }
 __attribute__((constructor)) static void init(void) {
   { // one unwind now: libunwind's thread key is created while few exist (an index under 32 needs no
@@ -1792,6 +1833,7 @@ __attribute__((constructor)) static void init(void) {
   // --no-children, --only NAME,...: any other process keeps the preload untraced (hooks pass through,
   // no memory, no file). The root is the first traced process, or an exec'd root (same pid).
   const char *rt = getenv("HEAPTIDE_ROOT"), *only = getenv("HEAPTIDE_ONLY");
+  own_pid = getpid();
   is_root = !rt || atoi(rt) == getpid(); nochild = !!getenv("HEAPTIDE_NOCHILD");
   if (!getenv("HEAPTIDE_ATTACH") && ((nochild && !is_root) || (only && !listed(only, program_invocation_short_name)))) return;
   // Mojo allocates through its bundled tcmalloc, which malloc hooks never see. Its runtime's sanitizer

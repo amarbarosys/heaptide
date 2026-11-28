@@ -195,6 +195,14 @@ rm -rf "$w/c_sigown"; rc=0
 waitfor 20 caught '^build/c_signal own$' 15 || true; pkill -TERM -x c_signal || true
 wait $p || rc=$?
 expect c_signal_own exit "$rc" 7
+# a program that sets SIGTERM back to the default after start-up (dash does) is still reported, and reads the default back
+rm -rf "$w/c_sigdfl"; rc=0
+./heaptide run --out "$w/c_sigdfl" -- build/c_signal dfl 2> "$w/c_sigdfl.err" & p=$!
+waitfor 20 grep -q dfl_readback "$w/c_sigdfl.err" || true; pkill -TERM -x c_signal || true
+wait $p || rc=$?
+expect c_signal_dfl exit "$rc" 143
+expect c_signal_dfl readback "$(grep -m1 -o 'dfl_readback=[0-9]' "$w/c_sigdfl.err" || true)" dfl_readback=1
+expect c_signal_dfl direct "$(sum c_sigdfl direct)" 4096
 # a full stack table: the counter stops at the limit (never wraps onto ids in use), the shim warns
 cc -O0 -g -o build/c_full tests/c_full.c
 HEAPTIDE_MAXSTACKS=100 run c_full -- build/c_full
@@ -211,7 +219,7 @@ grep -q "leak 100000 B cpu lose c_leak.c" "$w/sk_a.txt" && ok "ht.sh run names t
 grep -q "^100005 -> 0 B  lose c_leak.c" "$w/sk_prove.txt" && ok "ht.sh prove 100005 -> 0" || bad ht_prove "no before/after line ($w/sk_prove.txt)"
 mkdir -p "$w/sk_mine" && touch "$w/sk_mine/notes"; "$ht" run "$w/sk_mine" -- true > /dev/null 2>&1 || true
 [[ -e $w/sk_mine/notes ]] && ok "ht.sh run keeps a foreign DIR" || bad ht_guard "deleted $w/sk_mine"
-# a process that ends without its report (SIGKILL, _exit) still gets one, from its /dev/shm tables
+# a process that ends without its report (SIGKILL) still gets one, from its /dev/shm tables
 cc -O0 -g -o build/c_kill tests/c_kill.c
 rm -rf "$w/c_kill"; ./heaptide run --out "$w/c_kill" -- build/c_kill > "$w/c_kill.out" 2> "$w/c_kill.err" & p=$!
 waitfor 20 grep -q ready "$w/c_kill.out" || true; pkill -9 -x c_kill || true; wait $p || true
@@ -226,8 +234,10 @@ ls_line="  its last snapshot, with a leak scan, is kept: heaptide report $w/c_ki
 ls_json=$(./build/heaptide_report "$w/c_kill_ls" --json 2>/dev/null | grep -c '"last_snapshot"' || true)
 grep -qxF "$ls_line" "$w/c_kill_ls.txt" && (( ${ls_json:-0} >= 1 )) && ok "ended_last_snapshot banner line and JSON key" || bad ended_last_snapshot "no last-snapshot line/JSON ($w/c_kill_ls.txt)"
 grep -qF "last snapshot" "$w/c_kill.txt" && bad ended_last_snapshot "banner without a last-snapshot dir ($w/c_kill.txt)" || ok "ended_last_snapshot absent without the dir"
+# _exit() skips atexit (dash ends this way): the shim's _exit hook still writes the report, with a leak scan
 run c_exit -- build/c_kill exit
-has c_exit "ENDED WITHOUT A REPORT"
+expect c_exit reported "$(grep -c ' direct=' "$w/c_exit.err" || true)" 1
+expect c_exit ended "$(grep -c 'ENDED WITHOUT A REPORT' "$w/c_exit.txt" || true)" 0
 left=$(find /dev/shm -maxdepth 1 -name "heaptide.$(id -u).*" -newer "$w/c_kill.out" | wc -l)
 expect c_kill shm_left "$left" 0
 # allocator, mapping and report corner cases (an external review's reproducers)
