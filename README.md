@@ -23,6 +23,23 @@ heaptide report DIR [--json] [--top N] [--per N] [--supp FILE] [--no-default-sup
                     [--growth-limit MIB] [--folded leaked|live|peak|allocated|temporaries] [--kernels KERNEL_TRACE.csv] [--gui]
 ```
 
+## Capabilities
+
+| Capability | Command | Platform |
+|---|---|---|
+| Find leaks in a command (malloc family, mmap) | `heaptide run -- ./prog` | x86-64 Linux, glibc 2.34+ |
+| Trace only some child processes | `heaptide run --only NAME -- CMD` | x86-64 Linux |
+| Read the report (leaks, growth, peak, hotspots, temporaries) | `heaptide report DIR` | x86-64 Linux |
+| Machine-readable report, one object per process | `heaptide report DIR --json` | x86-64 Linux |
+| Budget gate: exit 1 on growth over a MiB limit | `heaptide report DIR --fail-on growth --growth-limit 16` | x86-64 Linux |
+| Compare two runs, exit 1 on a new leak site | `heaptide diff BASE NEW --fail-on new` | x86-64 Linux |
+| Folded stacks for speedscope, flamegraph.pl or inferno | `heaptide report DIR --folded leaked` | x86-64 Linux |
+| Interactive flame graph in one offline HTML file ([details](#every-call-path-at-once-heaptide-flame)) | `heaptide flame DIR --open` | Any browser; file made on x86-64 Linux |
+| GPU memory: HIP, Mojo GPU and pinned host buffers ([details](#gpu-and-python-need-one-flag-each)) | `heaptide run --gpu -- ./prog` | AMD ROCm/HIP, tested on gfx1100 |
+| Python allocations by source line ([details](#gpu-and-python-need-one-flag-each)) | `heaptide run --py -- python3 app.py` | CPython, GIL builds, x86-64 Linux |
+| Memory of an Android app over time, no root ([details](#an-android-package-no-root)) | `heaptide android PKG --serial S --secs 30` | Android over adb; arm64 phone tested, Fire TV Stick 4K in docs |
+| Compare two Android runs ([details](#an-android-package-no-root)) | `heaptide android-diff DIR_A DIR_B` | Android over adb |
+
 ## One report answers five questions
 
 [`examples/demo.c`](examples/demo.c) loses one 128 B node, and the 64 B child it points to, on
