@@ -4,8 +4,8 @@
 # Launcher checks (tests/run.sh sources this file; bash tests/t_cli.sh runs it alone). docs/testing.md rows:
 #   killsnap         SIGKILL after a --snapshot-every snapshot: DIR/last-snapshot keeps its leak scan, DIR still reports ENDED, no table left
 #   stop_int_ignored a shell's "&" job ignores SIGINT (the control that shows why stop uses SIGTERM)
-#   stop_term        heaptide stop: SIGTERM ends the server, its report names the planted leak
-#   stop_deaf        a server that ignores SIGTERM: exit 1, SIGKILL, the snapshot taken at stop is kept
+#   stop_term        heaptide stop: SIGTERM ends the server, its report names the planted leak, no ENDED banner (root shell: sh, then _dash, _bash)
+#   stop_deaf        a server that ignores SIGTERM: exit 1, SIGKILL, the snapshot taken at stop is kept (root shell: sh, then _dash, _bash)
 #   stop_none        stop on a DIR with no live process exits 2
 #   soak_grow        heaptide soak: a growing server gives a GROWN line and exit 1
 #   soak_flat        heaptide soak: a flat server gives no line and exit 0
@@ -21,9 +21,9 @@ cli_pat="^$PWD/build/c_(srv|killsnap)( |$)"
 cli_clean() { local d=${1:-}; pkill -KILL -f -- "$cli_pat" 2>/dev/null || true; [[ -z ${rp:-} ]] || cli_reap
               [[ -z $d ]] || ./heaptide report "$d" >/dev/null 2>&1 || true; }
 # cli_srv NAME [ARGS]: c_srv under `run` behind a shell's "&" job; sets rp (the wrapper) and sp (the server)
-# bash, never sh: dash (Ubuntu's sh) resets SIGTERM after the shim set its handler and ends by _exit(), so as root it never writes a report
+# rsh is the root shell: sh is dash on Ubuntu and bash on Arch, so the stop checks also name dash and bash
 cli_srv() { local t=$1; shift; rm -rf "$w/$t"; sp=
-            ./heaptide run --out "$w/$t" -- bash -c "$PWD/build/c_srv $* & wait" > "$w/$t.out" 2> "$w/$t.err" & rp=$!
+            ./heaptide run --out "$w/$t" -- "${rsh:-sh}" -c "$PWD/build/c_srv $* & wait" > "$w/$t.out" 2> "$w/$t.err" & rp=$!
             waitfor 20 grep -qs ready "$w/$t.out" || true
             sp=$(pgrep -nf -- "^$PWD/build/c_srv( |$)" || true); }
 cli_gone() { ! kill -0 "$1" 2>/dev/null; }
@@ -54,30 +54,36 @@ alive=1; [[ -n $sp ]] && waitfor 1 cli_gone "$sp" && alive=0
 expect stop_int_ignored alive "$alive" 1
 cli_clean "$d"
 
-# stop_term: SIGTERM, root last, the report names the leak
-cli_srv cli_term; d=$w/cli_term; rc=0
-./heaptide stop "$d" > "$w/cli_term.stop" 2>&1 || rc=$?
-expect stop_term exit "$rc" 0
-expect stop_term server_gone "$(if [[ -n $sp ]] && cli_gone "$sp"; then echo 1; else echo 0; fi)" 1
-cli_reap
-./heaptide report "$d" > "$w/cli_term.txt" 2>&1 || true
-# c_srv's 40 KiB leak is under the report's QUIET line while the shell holds the most stacks: the JSON lists every process
-./heaptide report "$d" --fail-on none --json > "$w/cli_term.json" 2>/dev/null || true
-expect stop_term lose_srv_direct "$(grep -c '"exe":"[^"]*/c_srv","cmdline":"[^"]*","root":false,"direct":40960,.*lose_srv' "$w/cli_term.json" || true)" 1
-expect stop_term ended "$(grep -c 'ENDED WITHOUT A REPORT' "$w/cli_term.txt" || true)" 0
-expect stop_term message "$(grep -c 'heaptide: stopped; report with: heaptide report' "$w/cli_term.stop" || true)" 1
-cli_clean "$d"
+# stop checks per root shell: dash resets SIGTERM after the shim armed it and leaves by _exit(), so a dash root once wrote no report
+cli_stops() { local rsh=$1 sfx=$2 rc d
+  # stop_term: SIGTERM, root last, the report names the leak
+  cli_srv "cli_term$sfx"; d=$w/cli_term$sfx; rc=0
+  ./heaptide stop "$d" > "$w/cli_term$sfx.stop" 2>&1 || rc=$?
+  expect "stop_term$sfx" exit "$rc" 0
+  expect "stop_term$sfx" server_gone "$(if [[ -n $sp ]] && cli_gone "$sp"; then echo 1; else echo 0; fi)" 1
+  cli_reap
+  ./heaptide report "$d" > "$w/cli_term$sfx.txt" 2>&1 || true
+  # c_srv's 40 KiB leak is under the report's QUIET line while the shell holds the most stacks: the JSON lists every process
+  ./heaptide report "$d" --fail-on none --json > "$w/cli_term$sfx.json" 2>/dev/null || true
+  expect "stop_term$sfx" lose_srv_direct "$(grep -c '"exe":"[^"]*/c_srv","cmdline":"[^"]*","root":false,"direct":40960,.*lose_srv' "$w/cli_term$sfx.json" || true)" 1
+  expect "stop_term$sfx" ended "$(grep -c 'ENDED WITHOUT A REPORT' "$w/cli_term$sfx.txt" || true)" 0
+  expect "stop_term$sfx" message "$(grep -c 'heaptide: stopped; report with: heaptide report' "$w/cli_term$sfx.stop" || true)" 1
+  cli_clean "$d"
 
-# stop_deaf: SIGTERM ignored; SIGKILL after the grace, the snapshot taken at stop survives
-cli_srv cli_deaf deaf; d=$w/cli_deaf; rc=0
-./heaptide stop "$d" --grace 1 > "$w/cli_deaf.stop" 2>&1 || rc=$?
-expect stop_deaf exit "$rc" 1
-expect stop_deaf names_last_snapshot "$(( $(grep -cF "$d/last-snapshot" "$w/cli_deaf.stop" || true) > 0 ))" 1
-expect stop_deaf server_gone "$(if [[ -n $sp ]] && cli_gone "$sp"; then echo 1; else echo 0; fi)" 1
-cli_reap
-./heaptide report "$d/last-snapshot" > "$w/cli_deaf.txt" 2>&1 || true
-expect stop_deaf lose_srv_direct "$(grep -cE 'direct 40960,.*lose_srv' "$w/cli_deaf.txt" || true)" 1
-cli_clean "$d"
+  # stop_deaf: SIGTERM ignored; SIGKILL after the grace, the snapshot taken at stop survives
+  cli_srv "cli_deaf$sfx" deaf; d=$w/cli_deaf$sfx; rc=0
+  ./heaptide stop "$d" --grace 1 > "$w/cli_deaf$sfx.stop" 2>&1 || rc=$?
+  expect "stop_deaf$sfx" exit "$rc" 1
+  expect "stop_deaf$sfx" names_last_snapshot "$(( $(grep -cF "$d/last-snapshot" "$w/cli_deaf$sfx.stop" || true) > 0 ))" 1
+  expect "stop_deaf$sfx" server_gone "$(if [[ -n $sp ]] && cli_gone "$sp"; then echo 1; else echo 0; fi)" 1
+  cli_reap
+  ./heaptide report "$d/last-snapshot" > "$w/cli_deaf$sfx.txt" 2>&1 || true
+  expect "stop_deaf$sfx" lose_srv_direct "$(grep -cE 'direct 40960,.*lose_srv' "$w/cli_deaf$sfx.txt" || true)" 1
+  cli_clean "$d"
+}
+cli_stops sh ""
+if command -v dash >/dev/null; then cli_stops dash _dash; else echo "heaptide-tests: SKIP stop_term_dash stop_deaf_dash: dash is not installed (ci-local runs them in ubuntu:24.04)" >&2; fi
+cli_stops bash _bash
 
 # stop_none: nothing alive in DIR
 mkdir -p "$w/cli_none"; rc=0
