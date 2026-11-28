@@ -230,6 +230,111 @@ def elf_type(path: String) -> Int:  # 0 not ELF (a font, a data file); 2 ET_EXEC
         return 0
 
 
+comptime SYM_LIMIT = 256 << 20  # a symbol or string table over this is skipped, never read
+
+
+@fieldwise_init
+struct Syms(Copyable, Movable):  # the function symbols of one module, sorted by value (ties: the earlier table entry last)
+    var lo: List[UInt64]
+    var hi: List[UInt64]
+    var noff: List[UInt32]  # name offset in strs
+    var strs: List[UInt8]
+
+    def lookup(self, addr: UInt64) -> String:
+        # a symbol names addr only when value <= addr < value + size: no guess up to the next symbol, a wrong name is worse than none
+        var a = 0
+        var b = len(self.lo)  # first index whose value is above addr
+        while a < b:
+            var m = (a + b) // 2
+            if self.lo[m] <= addr:
+                a = m + 1
+            else:
+                b = m
+        var k = a - 1
+        var tries = 0  # nested symbols: look back a few entries for one that holds addr
+        while k >= 0 and tries < 16:
+            if addr < self.hi[k]:
+                var s = Int(self.noff[k])
+                var e = s
+                while e < len(self.strs) and self.strs[e] != 0:
+                    e += 1
+                return String(from_utf8_lossy=Span(self.strs)[s:e])
+            k -= 1
+            tries += 1
+        return String()
+
+
+def elf_symbols(path: String) -> Syms:
+    # ELF64 little-endian: .symtab, else .dynsym, with its string table, by seek and bounded reads (never the whole module).
+    # Keeps STT_FUNC entries that are defined (st_shndx != 0) and sized, sorted by value. Anything else: no symbols.
+    var out = Syms(List[UInt64](), List[UInt64](), List[UInt32](), List[UInt8]())
+    try:
+        with open(path, "r") as f:
+            var h = f.read_bytes(64)
+            if len(h) < 64 or h[0] != 0x7F or h[1] != 0x45 or h[2] != 0x4C or h[3] != 0x46 or h[4] != 2 or h[5] != 1:
+                return out^
+            var shoff = u64(h, 0x28)
+            var shent = Int(h[0x3A]) | (Int(h[0x3B]) << 8)
+            var shnum = Int(h[0x3C]) | (Int(h[0x3D]) << 8)
+            if shoff == 0 or shent < 64 or shnum == 0 or shent * shnum > 1 << 24:
+                return out^
+            _ = f.seek(Int(shoff))
+            var sh = f.read_bytes(shent * shnum)
+            if len(sh) < shent * shnum:
+                return out^
+            var sym = -1
+            var dyn = -1
+            for i in range(shnum):
+                var t = u32(sh, i * shent + 4)
+                if t == 2 and sym < 0:
+                    sym = i
+                elif t == 11 and dyn < 0:
+                    dyn = i
+            var pick = sym if sym >= 0 else dyn
+            if pick < 0:
+                return out^
+            var o = pick * shent
+            var link = Int(u32(sh, o + 40))
+            var s_size = u64(sh, o + 32)
+            if link <= 0 or link >= shnum or s_size == 0 or s_size > SYM_LIMIT or u64(sh, o + 56) != 24:
+                return out^
+            var t_size = u64(sh, link * shent + 32)
+            if t_size == 0 or t_size > SYM_LIMIT:
+                return out^
+            _ = f.seek(Int(u64(sh, link * shent + 24)))
+            var strs = f.read_bytes(Int(t_size))
+            _ = f.seek(Int(u64(sh, o + 24)))
+            var tab = f.read_bytes(Int(s_size))
+            if len(strs) < Int(t_size) or len(tab) < Int(s_size):
+                return out^
+            var lo = List[UInt64]()
+            var hi = List[UInt64]()
+            var noff = List[UInt32]()
+            for i in range(Int(s_size) // 24):
+                var e = i * 24
+                var size = u64(tab, e + 16)
+                if (tab[e + 4] & 15) == 2 and (Int(tab[e + 6]) | Int(tab[e + 7])) != 0 and size > 0 and u32(tab, e) < UInt64(len(strs)):
+                    lo.append(u64(tab, e + 8))
+                    hi.append(u64(tab, e + 8) + size)
+                    noff.append(UInt32(u32(tab, e)))
+            var order = List[Int](capacity=len(lo))
+            for i in range(len(lo)):
+                order.append(i)
+
+            def before(a: Int, b: Int) {imm lo} -> Bool:
+                return lo[a] < lo[b] or (lo[a] == lo[b] and a > b)
+
+            sort(order, before)
+            for i in order:
+                out.lo.append(lo[i])
+                out.hi.append(hi[i])
+                out.noff.append(noff[i])
+            out.strs = strs^
+    except:
+        return Syms(List[UInt64](), List[UInt64](), List[UInt32](), List[UInt8]())
+    return out^
+
+
 def user_file(path: String) -> Bool:
     return path.startswith("/") and not path.startswith("/usr/") and not path.startswith("/opt/") and not ("/.venv/" in path)
 
@@ -283,6 +388,7 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
     var mods = List[String]()  # per request
     var pys = List[String]()  # a Python function or JIT runtime that names the frame, else ""
     var offs = List[UInt64]()  # module-relative address: names a frame no symbol table covers
+    var mp = List[Int]()  # per request: its mapping, or -1 (no module to read symbols from)
     for ip in ips:
         var q = len(mods)
         var in_file = False  # not for/else: Mojo 1.2.0 at -O3 skips that else (py:: frames lost)
@@ -294,12 +400,14 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
                     req += '"' + maps[0].path + '" 0x0\n'  # a quiet ?? answer
                     mods.append(String())
                     offs.append(0)
+                    mp.append(-1)
                     pys.append(String("[jit ", tag[byte=tag.rfind(":") + 1 :], "]"))
                 elif not m.path.endswith("libheaptide.so"):  # outside an ELF file (a bad unwind into a font): unnamed
                     req += ('"' + m.path + '" 0x' + hex(ip - (0 if fixed[mi] else m.start) - 1)[byte=2:] + "\n") if elf[mi] else ('"' + maps[0].path + '" 0x0\n')
                     mods.append(String(m.path[byte=m.path.rfind("/") + 1 :]))
                     pys.append(String())
                     offs.append(ip - (0 if fixed[mi] else m.start))
+                    mp.append(mi)
                 in_file = True
                 break
         if not in_file:  # in no file: a perf-map stub is a Python function
@@ -308,6 +416,7 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
                     req += '"' + maps[0].path + '" 0x0\n'
                     mods.append(String())
                     offs.append(0)
+                    mp.append(-1)
                     pys.append(p_name[pi])
                     break
         at.append(q if len(mods) > q else -1)
@@ -320,11 +429,13 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
                 offs.append(roots[ri] - (0 if fixed[mi] else m.start))
                 req += 'DATA "' + m.path + '" 0x' + hex(offs[len(offs) - 1])[byte=2:] + "\n"
                 mods.append(String(m.path[byte=m.path.rfind("/") + 1 :]))
+                mp.append(mi)
                 pys.append(String())
                 found = True
                 break
         if not found:
             mods.append(String())  # keeps root_names aligned with roots: no request, no answer
+            mp.append(-1)
             pys.append(String("?"))
             offs.append(0)
     var inp = dir + "/.sym." + pid + ".in"
@@ -336,7 +447,7 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
     var rc = external_call["system", Int32](cmd.unsafe_ptr())
     var text = String()
     if rc == 3 << 8:  # no symbolizer: sites name modules only
-        print("note: no llvm-symbolizer (install LLVM or set HEAPTIDE_SYMBOLIZER); sites show modules only", file=stderr)
+        print("note: no llvm-symbolizer or addr2line: functions named from the ELF symbol tables, no lines", file=stderr)
         for _ in range(len(mods)):
             text += "??\n??:0\n\n"
     elif rc != 0:
@@ -346,6 +457,8 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
             text = f.read()
     var lines = text.split("\n")
     var answers = List[Frame]()
+    var syms = List[Syms]()  # symbol tables read on first need, one per module
+    var sym_ix = Dict[Int, Int]()
     var li = 0
     for qi in range(len(mods)):
         if qi >= nq and pys[qi] == "?":  # a root in no mapping
@@ -379,8 +492,14 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
         loc = pl[pick].copy()
         if pys[qi].byte_length() > 0:
             func = pys[qi]
-        elif func == "??":
-            func = "[" + mods[qi] + "+0x" + hex(offs[qi])[byte=2:] + "]"
+        elif func == "??":  # the symbolizer has no answer (or none ran): the module's own symbol table, else module+offset
+            var nm = String()
+            if qi < nq and mp[qi] >= 0 and elf[mp[qi]] and offs[qi] > 0:
+                if mp[qi] not in sym_ix:
+                    sym_ix[mp[qi]] = len(syms)
+                    syms.append(elf_symbols(maps[mp[qi]].path))
+                nm = syms[sym_ix[mp[qi]]].lookup(offs[qi] - 1)  # the address the request used
+            func = nm^ if nm.byte_length() > 0 else "[" + mods[qi] + "+0x" + hex(offs[qi])[byte=2:] + "]"
         elif func.find("::") >= 0 and func.find("(") > 0:  # Mojo/C++: the signature is noise, keep the qualified name
             var name = String(func[byte=: func.find("(")])
             func = name^

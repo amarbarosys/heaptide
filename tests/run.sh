@@ -446,8 +446,17 @@ expect diff self_exit "$rc $(wc -c < "$w/diff_self.txt")" "0 0"
 rc=0; ./heaptide diff "$w/c_diff" "$w/c_diff_b" --fail-on none >/dev/null 2>&1 || rc=$?
 expect diff none_exit "$rc" 0
 for x in "--fail-on" "--fail-on bad" "--top" "--bogus"; do rc=0; ./heaptide diff "$w/c_diff" "$w/c_diff_b" $x >/dev/null 2>&1 || rc=$?; expect diff "bad_args[$x]" "$rc" 2; done
-HEAPTIDE_SYMBOLIZER=/nonexistent ./heaptide diff "$w/c_diff" "$w/c_diff_b" 2> "$w/diff_nosym.err" >/dev/null || true
-grep -q "warning: unnamed frames" "$w/diff_nosym.err" && ok "diff warns without names" || bad diff "no warning without llvm-symbolizer ($w/diff_nosym.err)"
+rc=0; HEAPTIDE_SYMBOLIZER=/nonexistent ./heaptide diff "$w/c_diff" "$w/c_diff_b" > "$w/diff_nosym.txt" 2> "$w/diff_nosym.err" || rc=$?
+grep -q "^NEW .*lose_b" "$w/diff_nosym.txt" && ! grep -q "lose_a" "$w/diff_nosym.txt" && (( rc == 1 )) && ok "diff_nosym_names lose_b NEW, lose_a not, exit 1" || bad diff_nosym_names "no-symbolizer diff rc=$rc ($w/diff_nosym.txt)"
+# the warning is printed exactly when the NEW dir's --sites file still holds a +0x frame (a stripped libc frame can remain)
+HEAPTIDE_SYMBOLIZER=/nonexistent ./build/heaptide_report "$w/c_diff_b" --fail-on none --sites "$w/diff_nosym.sites" >/dev/null 2>&1 || true
+if grep -qF '+0x' "$w/diff_nosym.sites"; then want=1; else want=0; fi
+expect diff_nosym_warn warning_printed "$(grep -c 'warning: unnamed frames' "$w/diff_nosym.err" || true)" "$want"
+# stripped copies of both binaries: static functions have no names at all, so the warning must show
+cc -O0 -g -DEXTRA -o build/c_diff_b_s tests/c_diff.c 2>/dev/null; cc -O0 -g -o build/c_diff_s tests/c_diff.c 2>/dev/null; strip -s build/c_diff_s build/c_diff_b_s
+run c_diff_s -- build/c_diff_s; run c_diff_b_s -- build/c_diff_b_s
+./heaptide diff "$w/c_diff_s" "$w/c_diff_b_s" > /dev/null 2> "$w/diff_stripped.err" || true
+grep -q "warning: unnamed frames" "$w/diff_stripped.err" && ok "diff_stripped_warns" || bad diff_stripped_warns "no warning on stripped binaries ($w/diff_stripped.err)"
 # no LLVM: addr2line names the frames (report/addr2sym.sh), so diff still matches across builds
 HEAPTIDE_SYMBOLIZER="$PWD/report/addr2sym.sh" ./heaptide diff "$w/c_diff" "$w/c_diff_b" > "$w/diff_a2l.txt" 2>&1 || true
 grep -q "^NEW .*lose_b c_diff.c" "$w/diff_a2l.txt" && ! grep -q "unnamed frames" "$w/diff_a2l.txt" && ok "diff names frames through addr2line" || bad diff "addr2line fallback ($w/diff_a2l.txt)"
@@ -550,7 +559,7 @@ expect c_mmapguard attach_exit "$rc" 0
 has c_mmapguard "held by: global keep"
 # symbolizer lookup: none found -> modules only, never a crash; one on PATH wins over ROCm's
 HEAPTIDE_SYMBOLIZER=/nonexistent ./build/heaptide_report "$w/demo" --top 1 > "$w/nosym.txt" 2>&1 || true
-has nosym "sites show modules only"
+grep -qF "note: no llvm-symbolizer or addr2line: functions named from the ELF symbol tables, no lines" "$w/nosym.txt" && grep -qF "handle_request" "$w/nosym.txt" && ok "nosym_names note text, report names handle_request" || bad nosym_names "no new note or no handle_request without a symbolizer ($w/nosym.txt)"
 # report automation: JSON on stdout stays parseable without a symbolizer; a bad --fail-on is an
 # error; a directory with a quote in its name works
 { HEAPTIDE_SYMBOLIZER=/nonexistent ./build/heaptide_report "$w/demo" --json 2>/dev/null || true; } | python3 -c "import json,sys; json.load(sys.stdin)" \
@@ -560,11 +569,15 @@ expect failon bad_value_exit "$rc" 2
 mkdir -p "$w/it's"; cp "$w"/demo/heaptide.* "$w/it's/"
 ./build/heaptide_report "$w/it's" > "$w/quote.txt" 2>&1 || true
 has quote "handle_request demo.c:9"
-has nosym "100 blocks) cpu  [demo+0x"
-# the offset is the frame's place in the module: the symbolizer maps it back to the allocating function
-off=$(grep -m1 -oE "100 blocks\) cpu  \[demo\+0x[0-9a-f]+" "$w/nosym.txt" | grep -oE "0x[0-9a-f]+$" || true)
+# a stripped binary has no symbol table: the frame keeps [module+0xoffset], and that offset is the frame's
+# place in the module, which the symbolizer maps back to the allocating function (of the unstripped build)
+cp build/demo build/demo_s; strip -s build/demo_s
+run demo_s --every 50 -- build/demo_s
+HEAPTIDE_SYMBOLIZER=/nonexistent ./build/heaptide_report "$w/demo_s" --top 1 > "$w/nosym_s.txt" 2>&1 || true
+grep -qF "100 blocks) cpu  [demo_s+0x" "$w/nosym_s.txt" && ok "nosym_offset keeps [demo_s+0x" || bad nosym_offset "no [demo_s+0x frame ($w/nosym_s.txt)"
+off=$(grep -m1 -oE "100 blocks\) cpu  \[demo_s\+0x[0-9a-f]+" "$w/nosym_s.txt" | grep -oE "0x[0-9a-f]+$" || true)
 sy=$(command -v llvm-symbolizer || echo /opt/rocm/llvm/bin/llvm-symbolizer)
-expect nosym offset_symbolizes "$([[ -n $off && -x $sy ]] && "$sy" --obj=build/demo "$off" | head -1)" handle_request
+expect nosym_offset offset_symbolizes "$([[ -n $off && -x $sy ]] && "$sy" --obj=build/demo "$off" | head -1)" handle_request
 real=$(command -v llvm-symbolizer || echo /opt/rocm/llvm/bin/llvm-symbolizer)
 mkdir -p "$w/bin"; printf '#!/bin/sh\necho used > "%s/bin/used"\nexec %s "$@"\n' "$PWD/$w" "$real" > "$w/bin/llvm-symbolizer"
 chmod +x "$w/bin/llvm-symbolizer"; PATH="$PWD/$w/bin:$PATH" ./build/heaptide_report "$w/demo" --top 1 > /dev/null 2>&1 || true
