@@ -34,10 +34,14 @@ script). Set `HEAPTIDE=` to point elsewhere. Full flag list: [docs/api.md](../..
 | "who holds this memory?" | `held` (native) and `py_held` (`--py`, Python names) | [json](references/json.md) |
 | "VRAM is not given back" | `--gpu --gpu-timeline all` | [runtimes](references/runtimes.md) § GPU |
 | "VRAM held beyond live blocks" (AMD) | the `GPU SCRATCH` block of the report; add `--kernels` with a `rocprofv3 --kernel-trace -f csv` of the same run to keep the dispatched kernels | [scratch](../../docs/scratch.md) |
+| deeper or shorter native stacks, or a warning snapshot near the memory limit | `run --depth N` (1..63; default 64) / `run --snapshot-at 85,95` (percents, 0 off; exported as `HEAPTIDE_SNAPSHOT_AT`) | [api](../../docs/api.md) § run |
 | a Python job | `--py`, add `--py-depth 4` for shared helpers | [runtimes](references/runtimes.md) § Python |
 | a long run that must show its own growth | `run --snapshot-every S` writes a full report every S seconds | [triage](references/triage.md) § growth |
 | a command that starts many processes | `run --no-children` (the command alone) or `--only NAME[,NAME]` (those process names) | [api](../../docs/api.md) § run |
 | a running process, no restart | `attach PID [--out DIR]` / `snapshot DIR [--label NAME]` (`NAME` keeps that state in `DIR/NAME`) / `detach DIR` | [runtimes](references/runtimes.md) § attach |
+| a server that must end with a report | `heaptide stop DIR [--grace S]`: snapshot, SIGTERM (root last), grace, then SIGKILL; `kill -INT` does nothing to a shell's `&` job; after a SIGKILL the snapshot is in `DIR/last-snapshot` | [runtimes](references/runtimes.md) § stop |
+| a leak verdict for a process that never ends | `heaptide soak DIR --secs N [--fail-on new\|grown\|none]` (two labelled snapshots, then diff) | [runtimes](references/runtimes.md) § stop |
+| `-g1` makes the binary huge | `heaptide split-debug BIN`: the lines move to `BIN.debug` next to it, the report keeps them | [runtimes](references/runtimes.md) § split-debug |
 | noise in the report (runtime one-time allocations, known leaks) | `report DIR --supp FILE` (a line per site substring); the ROCm default list is on, `--no-default-supp` turns it off; `--top N` sets rows per section | [api](../../docs/api.md) § report |
 | the report as a window, or as folded stacks | `report DIR --gui` (window), `report DIR --folded leaked\|live\|peak\|allocated\|temporaries` (for speedscope or flamegraph.pl) | [api](../../docs/api.md) § report |
 | an Android package's memory over time (no root, no rebuild) | `heaptide android PKG [--serial S] [--secs N] [--every S] [--out DIR]`; with several devices `--serial` is required; `heaptide android-diff DIR_A DIR_B` compares two runs. It shows which share grows (Java heap, native heap, code, stack), not the call site, and was checked on Android 11 only | [android](../../docs/android.md) |

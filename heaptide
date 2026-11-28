@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 AMARBARO · amarbaro.org labs
-# heaptide run [--gpu] [--py] [--py-depth N] [--every MS] [--snapshot-every S] [--gpu-timeline all|sites,streams,frag]
+# heaptide run [--gpu] [--py] [--py-depth N] [--depth N] [--every MS] [--snapshot-every S] [--snapshot-at LIST] [--gpu-timeline all|sites,streams,frag]
 #              [--no-children | --only NAME[,NAME]] [--out DIR] -- CMD...
 # heaptide report DIR [args]  (--supp FILE, --no-default-supp: report/default.supp drops the ROCm runtime's one-time allocations; --kernels TRACE.csv: GPU SCRATCH lists only the kernels a rocprofv3 trace dispatched; a GPU timeline prints GPU SCRATCH, the AMD scratch behind "held beyond live blocks", docs/scratch.md; Mojo sites name the function, -g1 adds file:line)   |   heaptide snapshot DIR [--label NAME] (every running process writes a report now; NAME keeps them in DIR/NAME)
 # heaptide attach PID [--out DIR]   (a running process: gdb loads heaptide into it; root under Yama 1)
 # heaptide detach DIR   (a last snapshot, then the process runs on untracked: no restart)
+# heaptide stop DIR [--grace S]   (a snapshot, SIGTERM to every traced process with the root last, SIGKILL after S s; exit 1: some needed it, their last snapshot is in DIR/last-snapshot)
+# heaptide soak DIR --secs N [--fail-on new|grown|none]   (snapshot soak-a, sleep N, snapshot soak-b, diff: a verdict for a process that never ends)
+# heaptide split-debug BIN   (BIN.debug takes the debug info; BIN is stripped, with a debuglink: the report keeps the lines)
 # heaptide flame DIR [-o OUT.html] [--open]   (an interactive flame graph, one offline HTML file)
 # heaptide diff BASE_DIR NEW_DIR [--fail-on new|grown|none] [--json] [--top N]   (exit 1: a new leak site)
 # heaptide android PKG [--serial S] [--secs N] [--every S] [--out DIR]   (an Android package's memory over time via adb, no root; android-diff DIR_A DIR_B)
@@ -132,7 +135,7 @@ case "${1:-}" in
         echo "heaptide: split-debug: $b $s0 B before; after $(stat -c %s "$b") B, and $b.debug $(stat -c %s "$b.debug") B (keep it next to $b)" >&2; exit 0 ;;
   android|android-diff) exec "$here/scripts/heaptide-android" "$@" ;;  # an Android package's memory over time, no root
   run) shift ;;
-  *) echo "usage: heaptide run [--gpu] [--py] [--py-depth N] [--every MS] [--snapshot-every S] [--gpu-timeline PARTS] [--no-children | --only NAME[,NAME]] [--out DIR] -- CMD... | heaptide report DIR [--json] [--top N] | heaptide snapshot DIR [--label NAME] | heaptide diff BASE NEW [--fail-on new|grown|none] | heaptide attach PID [--out DIR] | heaptide detach DIR | heaptide flame DIR [-o OUT.html] [--open]" >&2; exit 2 ;;
+  *) echo "usage: heaptide run [--gpu] [--py] [--py-depth N] [--depth N] [--every MS] [--snapshot-every S] [--snapshot-at LIST] [--gpu-timeline PARTS] [--no-children | --only NAME[,NAME]] [--out DIR] -- CMD... | heaptide report DIR [--json] [--top N] | heaptide snapshot DIR [--label NAME] | heaptide diff BASE NEW [--fail-on new|grown|none] | heaptide attach PID [--out DIR] | heaptide detach DIR | heaptide stop DIR [--grace S] | heaptide soak DIR --secs N [--fail-on new|grown|none] | heaptide split-debug BIN | heaptide flame DIR [-o OUT.html] [--open]" >&2; exit 2 ;;
 esac
 out=.work/heaptide; py=0; pyd=1
 while [[ $# -gt 0 && $1 != -- ]]; do

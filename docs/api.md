@@ -1,6 +1,6 @@
 # CLI reference
 
-heaptide is a command line tool. `./heaptide` is one bash launcher with nine subcommands. Run it
+heaptide is a command line tool. `./heaptide` is one bash launcher with twelve subcommands. Run it
 from a clone after `./build.sh`, or from the release tarball. With no subcommand, or an unknown
 one, it prints the usage line and exits 2.
 
@@ -16,6 +16,9 @@ default.
 | [`diff`](#diff) | compare two run directories site by site |
 | [`attach`](#attach) | start tracing a running process |
 | [`detach`](#detach) | stop tracing it, no restart |
+| [`stop`](#stop) | end a server cleanly: snapshot, SIGTERM, grace, SIGKILL |
+| [`soak`](#soak) | a leak verdict by diff for a process that never ends |
+| [`split-debug`](#split-debug) | move a binary's debug info into BIN.debug |
 | [`flame`](#flame) | write an interactive flame graph |
 | [`android`](#android) | an Android package's memory over time through adb, no root |
 
@@ -26,8 +29,8 @@ See [file-format.md](file-format.md).
 ## run
 
 ```
-heaptide run [--gpu] [--py] [--py-depth N] [--every MS] [--snapshot-every S] [--gpu-timeline PARTS]
-             [--no-children | --only NAME[,NAME]] [--out DIR] -- CMD...
+heaptide run [--gpu] [--py] [--py-depth N] [--depth N] [--every MS] [--snapshot-every S] [--snapshot-at LIST]
+             [--gpu-timeline PARTS] [--no-children | --only NAME[,NAME]] [--out DIR] -- CMD...
 ```
 
 Run `CMD` with the shim preloaded. At exit the shim writes `DIR/heaptide.<pid>.bin` for each
@@ -38,21 +41,24 @@ traced process.
 | `--gpu` | turn off Mojo's and PyTorch's pooling allocators, so each GPU buffer is its own block |
 | `--py` | trace Python allocations by line. `CMD` must start with `python`. Writes `py.<pid>.txt` |
 | `--py-depth N` | keep N Python frames per site (default 1, maximum 8) |
+| `--depth N` | keep N native frames per call stack (1 to 63, default 64; 8 under `--py`, which `--depth` overrides). Exports `HEAPTIDE_DEPTH` |
 | `--every MS` | GROWTH sampling period in ms (default 100) |
 | `--snapshot-every S` | write a full report every S seconds |
+| `--snapshot-at LIST` | a comma list of percents (0 to 99, 0 is off). Exports `HEAPTIDE_SNAPSHOT_AT`, which the shim reads for its snapshots near the memory limit; the launcher check proves the export only |
 | `--gpu-timeline PARTS` | `all`, or a comma list of `sites`, `streams`, `frag`: VRAM per site over the run |
 | `--no-children` | trace the command alone |
 | `--only NAME[,NAME]` | trace only processes with these names (argv[0] basename) |
 | `--out DIR` | output directory (default `.work/heaptide`). Earlier heaptide files in it are removed first; other files stay |
 
-`--py-depth`, `--every` and `--snapshot-every` take a number. A flag that needs a value and gets
+`--py-depth`, `--every` and `--snapshot-every` take a number, `--depth` an integer from 1 to 63. A flag that needs a value and gets
 none, or gets another flag, is exit 2.
 
 - Exit code: the exit code of `CMD`. Tool errors (bad flag, no command, `--py` without a python
   command) are exit 2, which a `CMD` that exits 2 also gives. Read stderr to tell them apart.
 - Output: `DIR/heaptide.<pid>.bin`, `DIR/root`, and with `--py` `DIR/py.<pid>.txt`. A process
   that ended without a report (SIGKILL, OOM killer, `_exit`) gets its `.bin` written afterwards
-  from `/dev/shm`, with no leak scan.
+  from `/dev/shm`, with no leak scan. If the process had written a snapshot, that file (with its
+  leak scan) stays in `DIR/last-snapshot`, and `run` removes that directory at its next start.
 - stderr: one `heaptide: pid=... direct=... indirect=...` line per process, then
   `heaptide: report with: heaptide report DIR`. A statically linked ASan program gets a warning.
 
@@ -66,7 +72,7 @@ heaptide report DIR [--json] [--top N] [--supp FILE] [--no-default-supp]
 
 Print the report for every process in `DIR`: LEAKS, GROWTH, PEAK, HOTSPOTS, TEMPORARIES, and
 PYTHON when present. Small helper processes fold into one QUIET line. If `DIR` holds the tables of
-a killed process, `report` writes its `.bin` first.
+a killed process, `report` writes its `.bin` first (the last snapshot stays in `DIR/last-snapshot`).
 
 | Flag | Meaning |
 |---|---|
@@ -142,6 +148,51 @@ so the same process cannot be attached again.
   is not a directory.
 - Output: refreshed `DIR/heaptide.<pid>.bin`. No report is written at the process's exit.
 
+## stop
+
+```
+heaptide stop DIR [--grace S]
+```
+
+End the traced processes of a server cleanly. `kill -INT` does nothing to a job a shell started
+with `&`, and a SIGKILL leaves no leak scan. `stop` finds every live process whose table in
+`/dev/shm` names `DIR`, takes `heaptide snapshot DIR` first (a failure is a warning), sends SIGTERM
+to all of them with the root (`DIR/root`) last, and waits up to S seconds (default 30). What is
+left gets SIGKILL, and `DIR` is recovered like after any kill.
+
+- Exit code: 0 every process ended on SIGTERM, 1 some needed SIGKILL (no leak scan at the end;
+  the snapshot taken at stop is in `DIR/last-snapshot`), 2 usage, or no live process in `DIR`.
+- Output: the reports of the processes that ended on SIGTERM; `DIR/last-snapshot` for the others.
+- `DIR` must be the run's `--out` as `run` wrote it: it is matched as a whole line of the table.
+
+## soak
+
+```
+heaptide soak DIR --secs N [--fail-on new|grown|none]
+```
+
+A verdict for a process that is attached or never ends: `snapshot DIR --label soak-a`, sleep N
+seconds, `snapshot DIR --label soak-b`, then `diff DIR/soak-a DIR/soak-b --fail-on X` (default
+`grown`). The diff text and its exit code are the result.
+
+- Exit code: that of `diff` (0, 1, or 2 on a tool error); 1 also when a snapshot fails.
+- Output: the diff on stdout; `DIR/soak-a` and `DIR/soak-b` stay. A leak that grows by less than
+  64 KiB and 10% in N seconds is not a GROWN line.
+
+## split-debug
+
+```
+heaptide split-debug BIN
+```
+
+Move the debug info out of an executable: `objcopy --only-keep-debug BIN BIN.debug`,
+`--strip-debug BIN`, then `--add-gnu-debuglink=BIN.debug BIN` (`llvm-objcopy` when `objcopy` is
+missing). The executable gets its plain size back, and the report still names the lines because
+its symbolizer follows the link to `BIN.debug`, which must stay next to `BIN`.
+
+- Exit code: 0 done, 1 an objcopy step failed, 2 usage or neither tool installed.
+- Output: stderr, the size of `BIN` before and after and the size of `BIN.debug`.
+
 ## flame
 
 ```
@@ -187,7 +238,7 @@ metric. Details and limits: [android.md](android.md).
 | `MOJO` | `build.sh` | the `mojo` that builds the report (`./.venv` wins over `PATH`) |
 | `HEAPTIDE_SYMBOLIZER` | `report` | the `llvm-symbolizer` to use |
 | `HEAPTIDE_DEFAULT_SUPP` | `report` | the default suppression list (the launcher sets `report/default.supp`) |
-| `HEAPTIDE_DEPTH` | `run` | native stack depth (default 64; 8 under `--py`) |
+| `HEAPTIDE_DEPTH` | `run` | native stack depth (default 64; 8 under `--py`); `run --depth N` sets it |
 | `HEAPTIDE_PY_MEM` | `run --py` | cap of the live Python table in MiB (default 1/8 of memory at start) |
 
 `run` sets the other `HEAPTIDE_*` variables from its flags. Do not set them by hand.

@@ -45,6 +45,22 @@ heaptide detach .work/ht                     # last snapshot, then the process r
   syscall; a block held only in such a thread's registers can show as leaked (never at exit).
 - Chromium-based browsers: only shared libraries' allocations are seen. Never attach to one in use.
 
+## Stop, soak, split-debug
+
+```
+heaptide stop .work/ht [--grace S]             # snapshot, SIGTERM (root last), wait S s (30), SIGKILL the rest
+heaptide soak .work/ht --secs N [--fail-on new|grown|none]   # snapshot soak-a, sleep, soak-b, diff (default grown)
+heaptide split-debug BIN                       # BIN.debug holds the debug info; BIN is plain size; keep both together
+```
+
+- `stop` exits 0 when SIGTERM was enough and the report is complete. Exit 1: some process needed
+  SIGKILL and has no leak scan; its last snapshot is in `DIR/last-snapshot` (`heaptide report DIR/last-snapshot`).
+  Exit 2: no live process traced into DIR. `kill -INT` is no way out: a shell's `&` job ignores it.
+- After any SIGKILL or OOM kill, a snapshot that `--snapshot-every` or `snapshot` wrote last is kept in
+  `DIR/last-snapshot` with its leak scan; `DIR` itself reports the process as ended without one.
+- `soak` is the verdict for an attached or never-ending process: exit 1 on a GROWN line (or NEW with `--fail-on new`).
+- `split-debug`: a Mojo `-g1` build keeps its lines in the report this way (seen on `tests/mojo_heap.mojo`).
+
 ## Children, signals, crashes
 
 - Children are traced, one report section each, named by command; `--no-children` or
