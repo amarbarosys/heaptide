@@ -1178,6 +1178,9 @@ def main() raises:
         if (u64(b, 48) & 640) == 640 and len(b) >= dr_at + 16:
             pre_b = u64(b, dr_at + 8)
         var exe = maps[0].path if len(maps) > 0 else String("?")
+        var last_snap = String()  # a killed process whose shim kept a last snapshot: DIR/last-snapshot, scanned for leaks
+        if ended and exists(dir + "/last-snapshot/heaptide." + pid + ".bin"):
+            last_snap = dir + "/last-snapshot"
         if flame_data or folded >= 0:
             flames.append(flame(stacks, maps, b, smp_at, nsamp, dir, pid, attached, folded))
             continue
@@ -1366,6 +1369,8 @@ def main() raises:
                 for i in range(min(len(sc), 10)):
                     json += String("," if i > 0 else "", '{"kernel":', jstr(sc[i][0]), ',"private":', sc[i][1], ',"bytes":', sc[i][2], "}")
                 json += "]}"
+            if last_snap.byte_length() > 0:
+                json += String(',"last_snapshot":', jstr(last_snap))
             json += "}"
             continue
 
@@ -1382,6 +1387,8 @@ def main() raises:
             print("WARN stack table full:", dropped, "allocations on stacks with no row are in no section below")
         if ended:
             print("ENDED WITHOUT A REPORT (SIGKILL, the OOM killer or _exit): written afterwards from its tables; no leak scan, PEAK and HOTSPOTS hold what it had")
+            if last_snap.byte_length() > 0:
+                print("  its last snapshot, with a leak scan, is kept: heaptide report", last_snap)
         print("LEAKS  direct", human(leak_d), " indirect", human(leak_i))
         if attached:
             if pre_b > 0:

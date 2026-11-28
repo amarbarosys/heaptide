@@ -218,6 +218,14 @@ waitfor 20 grep -q ready "$w/c_kill.out" || true; pkill -9 -x c_kill || true; wa
 ./build/heaptide_report "$w/c_kill" --top 3 > "$w/c_kill.txt" 2>&1 || true
 has c_kill "ENDED WITHOUT A REPORT"
 grep -qE "^   67108864 +cpu +big_alloc c_kill.c" "$w/c_kill.txt" && ok "c_kill names big_alloc with 64 MiB" || bad c_kill "no 64 MiB big_alloc site ($w/c_kill.txt)"
+# the banner names DIR/last-snapshot when the shim kept the last snapshot there (a hand-made dir stands in for it)
+kb=$(basename "$(ls "$w"/c_kill/heaptide.*.bin | head -1)")
+rm -rf "$w/c_kill_ls"; cp -r "$w/c_kill" "$w/c_kill_ls"; mkdir "$w/c_kill_ls/last-snapshot"; cp "$(ls "$w"/c_leak/heaptide.*.bin | head -1)" "$w/c_kill_ls/last-snapshot/$kb"
+./build/heaptide_report "$w/c_kill_ls" --top 3 > "$w/c_kill_ls.txt" 2>&1 || true
+ls_line="  its last snapshot, with a leak scan, is kept: heaptide report $w/c_kill_ls/last-snapshot"
+ls_json=$(./build/heaptide_report "$w/c_kill_ls" --json 2>/dev/null | grep -c '"last_snapshot"' || true)
+grep -qxF "$ls_line" "$w/c_kill_ls.txt" && (( ${ls_json:-0} >= 1 )) && ok "ended_last_snapshot banner line and JSON key" || bad ended_last_snapshot "no last-snapshot line/JSON ($w/c_kill_ls.txt)"
+grep -qF "last snapshot" "$w/c_kill.txt" && bad ended_last_snapshot "banner without a last-snapshot dir ($w/c_kill.txt)" || ok "ended_last_snapshot absent without the dir"
 run c_exit -- build/c_kill exit
 has c_exit "ENDED WITHOUT A REPORT"
 left=$(find /dev/shm -maxdepth 1 -name "heaptide.$(id -u).*" -newer "$w/c_kill.out" | wc -l)
