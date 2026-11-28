@@ -28,7 +28,7 @@ waitfor() { local i; for ((i = 0; i < $1 * 20; i++)); do "${@:2}" && return 0; s
 caught() { local p m; p=$(pgrep -nf -- "$1") || return 1; m=$(awk '/^SigCgt/ {print $2}' "/proc/$p/status" 2>/dev/null) || return 1
            (( (16#${m:-0} >> ($2 - 1)) & 1 )); }
 
-for t in c_leak c_reach c_churn c_grow c_flat c_setup c_mmap c_slow c_fork c_interior c_realloc c_peak c_reserve c_signal c_snapshot c_remap c_crash c_steady c_forkmt c_rtsig c_cache c_sleep c_diff c_attach c_binptr c_threads; do cc -O0 -g -o "build/$t" "tests/$t.c"; done
+for t in c_leak c_reach c_churn c_grow c_flat c_setup c_mmap c_slow c_fork c_interior c_realloc c_peak c_reserve c_signal c_snapshot c_remap c_crash c_steady c_forkmt c_rtsig c_cache c_sleep c_diff c_attach c_binptr c_threads c_jitmap; do cc -O0 -g -o "build/$t" "tests/$t.c"; done
 
 run c_leak -- build/c_leak
 expect c_leak direct "$(sum c_leak direct)" 100005
@@ -582,6 +582,13 @@ real=$(command -v llvm-symbolizer || echo /opt/rocm/llvm/bin/llvm-symbolizer)
 mkdir -p "$w/bin"; printf '#!/bin/sh\necho used > "%s/bin/used"\nexec %s "$@"\n' "$PWD/$w" "$real" > "$w/bin/llvm-symbolizer"
 chmod +x "$w/bin/llvm-symbolizer"; PATH="$PWD/$w/bin:$PATH" ./build/heaptide_report "$w/demo" --top 1 > /dev/null 2>&1 || true
 expect symbolizer from_path "$(cat "$w/bin/used" 2>/dev/null || true)" used
+
+# a JIT with a perf map names its own functions (no py:: prefix), in an anonymous and a memfd mapping
+for m in anon memfd; do
+  run jit_$m -- build/c_jitmap $m
+  jt=$(grep -m1 "blocks) cpu " "$w/jit_$m.txt" || true)
+  [[ $jt == *jit_alloc_fn* && $jt != *py::jit_alloc_fn* && $jt != *"[jit "* ]] && ok "jit_$m site shows jit_alloc_fn" || bad jit_$m "site lacks jit_alloc_fn or has a wrong prefix ($w/jit_$m.txt)"
+done
 
 if python3 -c "import numpy" 2>/dev/null; then
   run py_leak --py -- python3 tests/py_leak.py

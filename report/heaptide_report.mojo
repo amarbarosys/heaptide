@@ -346,6 +346,7 @@ struct Frame(Copyable, Movable):
     var user: Bool  # the user's own code: own source file, own executable, a Python function
     var shown: Bool  # False: libheaptide's own frame, or an address in no mapping
     var inl: String  # functions inlined into this one at the address, innermost first, "func file:line <- ..."
+    var jit: Bool  # named by a JIT: its perf map entry, or [jit runtime]
 
     def text(self) -> String:
         if self.loc.startswith("??") or self.loc.endswith(":0:0"):  # ":0:0": a Mojo binary built without -g names functions, no lines
@@ -369,11 +370,14 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
             for l in text.split("\n"):
                 var f3 = l.split(" ", 2)
                 if len(f3) == 3:
-                    var nm = String(f3[2][byte=4:]) if f3[2].startswith("py::") else String(f3[2])
-                    var colon = nm.find(":")
                     p_lo.append(hexval(f3[0]))
                     p_hi.append(p_lo[len(p_lo) - 1] + hexval(f3[1]))
-                    p_name.append(String("py::", nm[byte=:colon], " ", nm[byte=nm.rfind("/") + 1 :]) if colon > 0 else String("py::", nm))
+                    if f3[2].startswith("py::"):  # CPython: py::name:file; any other JIT prints its own entry text
+                        var nm = String(f3[2][byte=4:])
+                        var colon = nm.find(":")
+                        p_name.append(String("py::", nm[byte=:colon], " ", nm[byte=nm.rfind("/") + 1 :]) if colon > 0 else String("py::", nm))
+                    else:
+                        p_name.append(String(f3[2]))
     except:
         pass
     var exe = String(maps[0].path[byte=maps[0].path.rfind("/") + 1 :]) if len(maps) > 0 else String()
@@ -401,7 +405,12 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
                     mods.append(String())
                     offs.append(0)
                     mp.append(-1)
-                    pys.append(String("[jit ", tag[byte=tag.rfind(":") + 1 :], "]"))
+                    var jn = String()  # the perf map first: a JIT that writes one names its own functions
+                    for pi in range(len(p_lo)):
+                        if ip >= p_lo[pi] and ip < p_hi[pi]:
+                            jn = p_name[pi].copy()
+                            break
+                    pys.append(jn^ if jn.byte_length() > 0 else String("[jit ", tag[byte=tag.rfind(":") + 1 :], "]"))
                 elif not m.path.endswith("libheaptide.so"):  # outside an ELF file (a bad unwind into a font): unnamed
                     req += ('"' + m.path + '" 0x' + hex(ip - (0 if fixed[mi] else m.start) - 1)[byte=2:] + "\n") if elf[mi] else ('"' + maps[0].path + '" 0x0\n')
                     mods.append(String(m.path[byte=m.path.rfind("/") + 1 :]))
@@ -510,10 +519,10 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
             continue
         # user frame: own source file, or (no debug info) a frame in the program's own executable
         var user = (user_file(String(loc[byte=: loc.find(":")])) if loc.find(":") > 0 else False) or (loc.startswith("??") and mods[qi] == exe and not exe.startswith("python")) or (loc.endswith(":0:0") and mods[qi] == exe and not exe.startswith("python") and not (func.startswith("std::") or func.startswith("max::"))) or (pys[qi].byte_length() > 0 and not func.startswith("[jit "))  # a static python: its frames are the interpreter
-        answers.append(Frame(func^, loc^, user, True, inl^))
+        answers.append(Frame(func^, loc^, user, True, inl^, pys[qi].byte_length() > 0 and not pys[qi].startswith("py::")))
     var frames = List[Frame]()
     for a in at:
-        frames.append(answers[a].copy() if a >= 0 else Frame(String(), String("??"), False, False, String()))
+        frames.append(answers[a].copy() if a >= 0 else Frame(String(), String("??"), False, False, String(), False))
     return frames^
 
 
@@ -803,7 +812,7 @@ def flame(stacks: List[Stack], maps: List[Mapping], b: List[UInt8], smp_at: Int,
             f_name.append(names[f.func])
             f_file.append(files[file])
             f_line.append(line)
-            f_cat.append(1 if f.func.startswith("py::") else (3 if f.func.startswith("[jit ") else (0 if f.user else 2)))
+            f_cat.append(1 if f.func.startswith("py::") else (3 if f.jit or f.func.startswith("[jit ") else (0 if f.user else 2)))
         fid.append(keys[k])
     var parent: List[Int] = [-1]
     var frame: List[Int] = [-100]  # -100 the process, -1 - kind a kind node, else a frame
