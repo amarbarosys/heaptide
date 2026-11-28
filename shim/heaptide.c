@@ -86,6 +86,12 @@ typedef struct { _Alignas(64) _Atomic int64_t k[8]; pend_t pend[16]; } slot_t;
 static slot_t lslot0[SLOTS], *lslot = lslot0;  // in the /dev/shm file once mapped
 static TLS int my_slot = -1;
 static TLS unsigned tick;
+// A thread's last capture: the raw frames, their kind and stream tag, and the stack id they gave.
+// One TLS pointer, memory from vm() in new_thread(): a TLS array would come out of glibc's static
+// surplus when attach loads the shim with dlopen.
+enum { MEMO_B = 4096 };
+typedef struct { uint32_t id, kind, d; uintptr_t tag; void *ips[DEPTH + 4]; } memo_t;
+static TLS memo_t *memo;
 // --gpu-timeline (1 sites, 2 streams, 4 frag): GPU/HOST rows skip the batch so the sampler reads
 // them current; each change is one {sample << 32 | id, live bytes} entry in tl
 static int tl_parts;
@@ -98,19 +104,25 @@ static void *vm(size_t n);
 // The stack goes back at thread exit (a key destructor): 10k short threads kept 10k mappings.
 static pthread_key_t alt_key;
 static pthread_once_t alt_once = PTHREAD_ONCE_INIT;
+// The key's value is the thread's memo page followed by its signal stack.
 static void alt_free(void *p) {
+  memo = 0;  // a later destructor of this thread may still allocate
   sigaltstack(&(stack_t){.ss_flags = SS_DISABLE}, 0);
-  syscall(SYS_munmap, p, 1 << 16);
+  syscall(SYS_munmap, p, MEMO_B + (1 << 16));
 }
 static void alt_init(void) { pthread_key_create(&alt_key, alt_free); }
 static void new_thread(void) {
   my_slot = atomic_fetch_add(&nslot, 1);
   stack_t a;
-  if (!sigaltstack(0, &a) && (a.ss_flags & SS_DISABLE) && (a.ss_sp = vm(1 << 16))) {
-    sigaltstack(&(stack_t){a.ss_sp, 0, 1 << 16}, 0);
+  char *m = 0;
+  if (!sigaltstack(0, &a) && (a.ss_flags & SS_DISABLE) && (m = vm(MEMO_B + (1 << 16)))) {
+    sigaltstack(&(stack_t){m + MEMO_B, 0, 1 << 16}, 0);
     pthread_once(&alt_once, alt_init);
-    pthread_setspecific(alt_key, a.ss_sp);
-  }
+    pthread_setspecific(alt_key, m);
+  } else if (gettid() == getpid()) {
+    m = vm(MEMO_B);  // the main thread: no key, since a key block's calloc re-enters an allocator holding its lock
+  } else m = 0;      // a thread with a signal stack of its own: no memo
+  memo = (memo_t *)m;
 }
 static void add_live(int kind, int64_t d) {
   if (my_slot < 0) new_thread();
@@ -293,6 +305,18 @@ static int unw_ready(void) {
 // capture counts itself on its slot's line; fork_lock raises forking and waits for every line to drain.
 static _Atomic int forking;
 static struct { _Alignas(64) _Atomic int n; } unw_in[256];
+// Index of the first frame whose address appeared earlier, else d: a 128-slot open-addressing set
+// of frame indexes (d <= DEPTH), one pass instead of comparing every pair.
+static inline int first_repeat(void **ips, int d) {
+  uint8_t t[128] = {0};
+  for (int i = 0; i < d; i++) {
+    unsigned h = (uint64_t)(uintptr_t)ips[i] * 0x9e3779b97f4a7c15ULL >> 57;
+    for (; t[h]; h = (h + 1) & 127)
+      if (ips[t[h] - 1] == ips[i]) return i;
+    t[h] = i + 1;
+  }
+  return d;
+}
 __attribute__((always_inline)) static inline uint32_t stack_raw(int kind);
 __attribute__((always_inline)) static inline uint32_t stack_id(int kind) {  // inlined: one less frame to unwind
   if (my_slot < 0) new_thread();
@@ -318,14 +342,30 @@ __attribute__((always_inline)) static inline uint32_t stack_raw(int kind) {
   int d = unw_backtrace(buf, max + 4);                    // the Python line under torch's C++ even with --py
   while (d && (uintptr_t)*ips - self_lo < self_n) ips++, d--;  // our own frames
   if (d > max) d = max;
+#ifndef HT_OLD_STACK  // the same raw stack as this thread's last capture: its id, no cut and no intern
+  memo_t *m = memo;
+  if (m && m->d == (uint32_t)d && m->kind == (uint32_t)kind && m->tag == stream_tag && m->id && !memcmp(m->ips, ips, d * sizeof *ips))
+    return m->id;
+  if (m) m->id = 0, m->d = d, m->kind = kind, m->tag = stream_tag, memcpy(m->ips, ips, d * sizeof *ips);
+#endif
   // a stack ends before the first return address it repeats: recursion (an interpreter loop
   // re-entered through C, as CPython does for every import and callback) adds no new site
+#ifdef HT_OLD_STACK
   for (int i = 1; i < d; i++)
     for (int j = 0; j < i; j++)
       if (ips[j] == ips[i]) { d = i; goto cut; }
 cut:;
+#else
+  d = first_repeat(ips, d);
+#endif
   if (stream_tag && d < max && ips + d < buf + DEPTH + 4) ips[d++] = (void *)(1ULL << 63 | stream_tag);
+#ifndef HT_OLD_STACK
+  uint32_t id = intern(ips, d, kind);
+  if (m) m->id = id;
+  return id;
+#else
   return intern(ips, d, kind);
+#endif
 }
 
 static void track(void *p, size_t n, int kind) {
