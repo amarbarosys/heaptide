@@ -11,6 +11,9 @@
 # | hip_host | `hip_host.hip` on the real runtime, the same plant: the report's LEAKS name the lost pinned buffer (4096 B direct, line 13), the lost device block (32768 B, line 17) and the 500 B behind the buffer as indirect (line 14), and not the 1000 B behind the held buffer nor the held device block |
 # | c_argsleep direct | a thread asleep in a raw `read` holds the only pointer to 1 MiB in rsi: the snapshot scans the six argument registers from `/proc/self/task/TID/syscall`, so the block is no leak: 0 B |
 # | c_argsleep slept | the snapshot did not end that sleep early (exit 0) |
+# | c_attheap bit10 | an attached `.bin` header has flag bit 10 (1024): the samples' live column is the whole heap |
+# | c_attheap first_sample | `c_attheap` held 8 MiB before attach: the first sample is at least 8000000 B |
+# | c_attheap flat | it replaced blocks for 1.5 s: max - min of the live column is under 1 MiB |
 if ! declare -F expect >/dev/null; then set -euo pipefail; cd "$(dirname "$0")/.."; here=$PWD; cpu=0; [[ ${1:-} == --cpu ]] && cpu=1; w=.work/tests-shim; rm -rf "$w"; mkdir -p "$w"; ./build.sh >/dev/null; eval "$(sed -n '/^grepq() /p; /^fails=() n=0$/,/^$/p' tests/run.sh)"; alone=1; fi
 
 # stack_same: the O(d) repeat cut and the per-thread memo give the sites the nested loop gave
@@ -66,6 +69,19 @@ waitfor 20 grep -qs "heaptide: snapshot pid" "$w/c_argsleep.err" || true
 rc=0; wait $p || rc=$?
 expect c_argsleep direct "$(sum c_argsleep direct)" 0
 expect c_argsleep slept "$rc" 0
+
+# c_attheap: attached samples are the whole heap (mallinfo2 plus tracked host and mmap bytes)
+cc -O0 -g -o build/c_attheap tests/c_attheap.c
+rm -rf "$w/c_attheap"; build/c_attheap > "$w/c_attheap.pid" 2> "$w/c_attheap.err" & p=$!
+waitfor 20 test -s "$w/c_attheap.pid" || true
+./heaptide attach "$(head -1 "$w/c_attheap.pid")" --out "$w/c_attheap" 2> "$w/c_attheap.attach" || true
+wait $p || true
+bin=$(ls "$w"/c_attheap/heaptide.*.bin 2>/dev/null | head -1 || true)
+expect c_attheap bit10 "$(( $(od -An -tu8 -j48 -N8 "${bin:-/dev/null}" 2>/dev/null || echo 0) & 1024 ))" 1024
+lv=$(./build/heaptide_report "$w/c_attheap" --flame-data --fail-on none 2>/dev/null | jq -r '.[0].samples.cpu | "\(.[0]) \(max - min)"' || true)
+lv=${lv:-0 99999999999}  # no samples: both fail
+(( ${lv%% *} >= 8000000 )) && ok "c_attheap first_sample=${lv%% *}" || bad c_attheap "first_sample '${lv%% *}', want >= 8000000 ($w/c_attheap)"
+(( ${lv##* } < 1048576 )) && ok "c_attheap flat=${lv##* }" || bad c_attheap "flat: live column moved ${lv##* } B, want < 1 MiB ($w/c_attheap)"
 
 if [[ -n ${alone:-} ]]; then
   scope=""; (( cpu )) && scope=" (cpu only: GPU checks not run)"

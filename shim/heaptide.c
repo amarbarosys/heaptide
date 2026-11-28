@@ -756,10 +756,26 @@ static void timeline(uint64_t i) {
   { REAL((void *, int, void *), "hipMemPoolGetAttribute"); if (!r || r(pool, 5, &res) || r(pool, 7, &used)) return; }  // reserved, used
   tl_add(i, ~0u - 1, res > used ? res - used : 0, &last[4097]);
 }
+// Attached to a program on glibc malloc, the heap it held before attach is in no site, so the live column
+// is mallinfo2's whole heap plus the host and mmap bytes heaptide tracks (flag bit 2 here, bit 10 of the
+// file's). mallinfo2 walks every free chunk: a call over 2 ms is made every k-th tick, k = its cost / 2 ms.
+typedef struct { size_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost; } mi_t;
+static mi_t (*heap_mi)(void);
+static int heap_mode, heap_skip;
+static uint64_t heap_val;
+static uint64_t heap_bytes(void) {
+  if (heap_skip-- > 1) return heap_val;
+  uint64_t t = now_ns();
+  mi_t m = heap_mi();
+  uint64_t dt = now_ns() - t;
+  heap_val = m.uordblks + m.hblkhd;
+  heap_skip = dt > 2000000 ? (int)(dt / 2000000 < 600 ? dt / 2000000 : 600) + 1 : 1;
+  return heap_val;
+}
 static void sample(void) {
   uint64_t i = nsamples;  // written, then counted: a reader never sees half a sample
   if (i >= MAXSAMPLES) return;
-  samples[i][0] = now_ns(); samples[i][1] = live_total(CPU) + live_total(HOST) + live_total(MMAP); samples[i][2] = live_total(GPU);
+  samples[i][0] = now_ns(); samples[i][1] = (heap_mi ? heap_bytes() : live_total(CPU)) + live_total(HOST) + live_total(MMAP); samples[i][2] = live_total(GPU);
   nsamples = i + 1;
   if (tl) timeline(i);
 }
@@ -996,9 +1012,10 @@ static void attach(void) {
   // PartitionAlloc, a jemalloc or tcmalloc build export malloc): RTLD_NEXT from a library loaded
   // RTLD_LOCAL finds libc's, and a block allocated before attach then reached libc's free (abort).
   scope = RTLD_DEFAULT; r_malloc = 0; resolve();
-  typedef struct { size_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost; } mi_t;
   mi_t (*mi)(void) = r_dlsym(RTLD_DEFAULT, "mallinfo2"), m;
   if (mi) m = mi(), H->pre_b = m.uordblks + m.hblkhd;  // glibc 2.33+; a program on its own allocator reads ~0
+  Dl_info dm, di;  // samples read mallinfo2 only when malloc is glibc's: the program's own allocator is not in it
+  if (mi && dladdr((void *)r_malloc, &dm) && dladdr((void *)mi, &di) && dm.dli_fbase == di.dli_fbase) heap_mi = mi, heap_mode = 1;
   char *maps = vm(1 << 20);  // only when attached: a static buffer cost every program 2 MB resident
   if (!maps) return;
   slurp("/proc/self/maps", maps, 1 << 20);
@@ -1285,9 +1302,10 @@ static void report(int final) {
     // header that disagrees with the sections shifts every offset after them
     uint64_t nips_w = ips_used, nsmp_w = nsamples;
     uint64_t hdr[8] = {0x4544495450414548ULL /* "HEAPTIDE" */, (uint64_t)pid, n, nips_w, nsmp_w, (uint64_t)every_ms,
-                       7 | (tl ? 8 : 0) | (attached ? 16 : 0) | 32 | (is_root ? 64 : 0) | 128 | (pm_pid ? 256 : 0) | (attached ? 512 : 0) /* leaked block counts, retention,
+                       7 | (tl ? 8 : 0) | (attached ? 16 : 0) | 32 | (is_root ? 64 : 0) | 128 | (pm_pid ? 256 : 0) | (attached ? 512 : 0) | (heap_mode ? 1024 : 0) /* leaked block counts, retention,
                        timeline, then maps text; attached; the command line after the maps; root; the drop count last; ended
-                       without a report (written afterwards from the /dev/shm tables: no leak scan); bytes in use before attach */, 0};
+                       without a report (written afterwards from the /dev/shm tables: no leak scan); bytes in use before attach; the samples are the
+                       whole heap (mallinfo2) */, 0};
     wr(fd, hdr, sizeof hdr);
     wr(fd, ips_arena, nips_w * 8);
     wr(fd, rows + 1, n * sizeof(row_t));
@@ -1683,7 +1701,7 @@ static void postmortem(const char *path) {
   maxstacks = h.maxstacks; ips_cap = h.ips_cap;
   if (!shm_map(fd) || !(mm = cold((size_t)sizeof(map_t) << 20)) || !(rs = cold((size_t)sizeof(map_t) << 20)) || !(dn = cold((size_t)sizeof(map_t) << 20))) _exit(2);
   snprintf(shm_path, sizeof shm_path, "%s", path);
-  pm_pid = H->pid; every_ms = H->every_ms; is_root = H->flags & 1; attached = !!(H->flags & 2);
+  pm_pid = H->pid; every_ms = H->every_ms; is_root = H->flags & 1; attached = !!(H->flags & 2); heap_mode = !!(H->flags & 4);
   snprintf(outdir, sizeof outdir, "%s", H->out);
   report(1);
   _exit(0);
@@ -1736,7 +1754,7 @@ __attribute__((constructor)) static void init(void) {
   if ((e = getenv("HEAPTIDE_OUT"))) snprintf(outdir, sizeof outdir, "%s", e);
   if (shm) {  // what a report written after this process is gone needs
     H->magic = 0x4544495450414548ULL; H->pid = getpid(); H->every_ms = every_ms; H->maxstacks = maxstacks; H->ips_cap = ips_cap;
-    H->flags = is_root | attached << 1;
+    H->flags = is_root | attached << 1 | heap_mode << 2;
     H->pre_b = hdr0.pre_b;  // attach() ran before the file was mapped
     snprintf(H->out, sizeof H->out, "%s", outdir);
     ssize_t k = slurp("/proc/self/cmdline", H->cl, sizeof H->cl);
