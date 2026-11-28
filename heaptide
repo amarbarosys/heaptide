@@ -15,9 +15,17 @@ here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 # in /dev/shm; write its report into DIR now. Called after a run and by report, for when the kill took the
 # wrapper too (systemd stops a whole unit on OOM)
 recover() {
-  local f out; out=$(readlink -f "$1")
+  local f k out p; out=$(readlink -f "$1")
   for f in /dev/shm/heaptide."$(id -u)".*; do
     [[ -f $f ]] && ! kill -0 "${f##*.}" 2>/dev/null && head -c 8192 "$f" | grep -qaF -- "$out" || continue
+    # the post-mortem writer replaces DIR/heaptide.PID.bin, which may be the last --snapshot-every snapshot
+    # with its leak scan: a hard link keeps that file (rename() swaps the directory entry, not the inode)
+    p=${f##*.}
+    if [[ -e $out/heaptide.$p.bin ]]; then
+      mkdir -p "$out/last-snapshot"
+      for k in "heaptide.$p.bin" "py.$p.txt" "pyheld.$p.txt" "perf.$p.map"; do [[ ! -e $out/$k ]] || ln -f "$out/$k" "$out/last-snapshot/$k"; done
+      echo "heaptide: $p ended without a report; its last snapshot (with a leak scan) is kept in $1/last-snapshot" >&2
+    fi
     HEAPTIDE_POSTMORTEM=$f LD_PRELOAD="$here/build/libheaptide.so" /usr/bin/true || echo "heaptide: FAIL post-mortem report from $f" >&2
     rm -f "$f"
   done
@@ -112,7 +120,7 @@ done
 [[ $# -gt 0 ]] || { echo "FAIL heaptide: no command" >&2; exit 2; }
 mkdir -p "$out"; export HEAPTIDE_OUT=$(readlink -f "$out"); unset HEAPTIDE_ROOT
 # a reused DIR: an earlier run's files would join this run's report; other files stay
-rm -f "$out/root" "$out"/heaptide.*.bin "$out"/py.*.txt "$out"/pyheld.*.txt
+rm -f "$out/root" "$out"/heaptide.*.bin "$out"/py.*.txt "$out"/pyheld.*.txt; rm -rf "$out/last-snapshot"
 if (( py )); then
   export HEAPTIDE_PY=1
   [[ $(basename "$1") == python* ]] || { echo "FAIL heaptide: --py needs a python command" >&2; exit 2; }
