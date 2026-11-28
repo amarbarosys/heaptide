@@ -68,6 +68,13 @@ until then the event is kept without a stack. It also records the writable anony
 report time they are scanned as roots, skipping the blocks tracked since attach, so a block that
 is reachable only through older memory is not reported as lost. The report header carries an
 attached flag: live bytes start at 0 there, so the report gives no growth verdict.
+When the program's malloc is glibc's (`mallinfo2` and the `malloc` attach resolved are in one module),
+each sample's live column is `mallinfo2().uordblks + hblkhd` plus the host and mmap bytes heaptide
+tracks, so the heap the program held before attach is in it and a program that only replaces blocks
+reads flat: header flag bit 10 says so, and the `/dev/shm` header carries the mode, so a post-mortem
+file agrees. `mallinfo2` walks every free chunk: each call is timed, and one over 2 ms is made only
+every k-th tick (k = its cost / 2 ms, at most 600) with the last value reused. A program on its
+own allocator keeps the column of bytes tracked since attach, which starts at 0.
 
 **Detach.** `heaptide detach DIR` takes a snapshot, then creates `OUT/detach`; the sampler sees it
 and sets the flags a final report sets (hooks pass through, no report at exit, sampler stops). It
@@ -100,7 +107,9 @@ libc `free`), so every Mojo allocation passes through the hooks above.
 
 1. `unw_backtrace` (libunwind, per-thread cache) collects up to 64 return addresses. The shim's
    own frames are dropped. The stack ends before the first address it repeats: CPython re-enters
-   its eval loop through C on every import and callback, and recursion adds no new call site.
+   its eval loop through C on every import and callback, and recursion adds no new call site. The
+   first repeat is found in one pass with a 128-slot open-addressing set of frame indexes; comparing
+   every pair was 52% of the time at 48 frames (`perf`, `bench/deep_bench.c`), the unwind 33%.
 2. The frames are hashed (64-bit) into a stack id. The table entry also keeps a second,
    independent 32-bit hash; a hit whose check differs is another stack and takes the next key. A new stack copies its frames into one mmap'd
    arena and gets a 56 B counter row.
@@ -121,6 +130,19 @@ A call stack's id comes from a sharded hash table under a spinlock; each thread 
 takes no lock. Before the cache, 8 threads allocating at one site spent 80% of their time queued
 on one shard's lock (perf) and the benchmark moved +-30% with code layout alone.
 
+A thread also keeps the raw frames of its last capture with their kind and stream tag. When the next
+capture is identical (`memcmp`), it returns the same id with no repeat cut and no hashing; the unwind
+itself still runs, since the frames are what is compared. The memory is one page from `vm()` in
+`new_thread()`, reached through one TLS pointer (a TLS array would come out of glibc's static surplus
+when attach loads the shim with `dlopen`), and goes back with the signal stack at thread exit. The main
+thread gets its page without a key: `pthread_setspecific` for a key past 32 allocates a key block, and a
+hook can run under the program's own allocator lock (PartitionAlloc maps memory under it), which then
+sleeps on itself. A thread with a signal stack of its own has no memo and takes the plain path.
+Measured on 48 distinct frames, 2M malloc/free of 64 B (`bench/deep.sh`, 7 interleaved rounds, medians,
+the shim against one built with `-DHT_OLD_STACK`): one site 1.43 s -> 0.57 s, two sites alternating
+(the memo never hits) 1.45 s -> 0.85 s. On `bench/mojo_alloc.mojo` (40 distinct frames, bare 0.05 s):
+1.16 s -> 0.77 s, max RSS 12.6 MB either way.
+
 `realloc(p, 0)` frees `p` (glibc), so only a failed non-zero `realloc` restores the old block; a
 failed `hipFree` restores its block too. `errno` is saved around the bookkeeping. The `dlsym` hook
 hands out its HIP wrappers only when the real symbol exists. `mremap` moves the part of every
@@ -139,6 +161,19 @@ splits an entry, `mremap` re-homes it at the call site the way `realloc` does, a
 replaces whatever was mapped there.
 
 A sampler thread records time, live host bytes and live GPU bytes every `--every` ms.
+
+**Near the memory limit.** A process the OOM killer takes ends with no leak scan, so the sampler also
+watches memory use. Every tick it reads use, every 10th tick the limit: `HEAPTIDE_MEM_LIMIT` (bytes)
+against the process's own RSS (`/proc/self/statm`); else the tightest cgroup v2 level of
+`/proc/self/cgroup` (the one with the least `memory.max - memory.current`); else `/proc/meminfo`
+(`MemTotal` against `MemTotal - MemAvailable`). All reads go through `slurp`, so the sampler never calls
+malloc. On the first crossing of each percent in `HEAPTIDE_SNAPSHOT_AT` (a comma list, default `85,95`,
+`0` = off) it prints `heaptide: memory at N% of the limit: snapshot` and takes the usual snapshot. A
+crossing is skipped, with the reason on stderr, when the process's own RSS is under a quarter of the
+limit (another process fills the box), a snapshot child still runs, or live blocks x 42 B (the scan's
+arrays) exceed half the room left. Every snapshot child writes 1000 to `/proc/self/oom_score_adj` before
+it scans, so the OOM killer takes the child first. A run under `MemoryMax=256M` that was killed at
+256 MiB left both snapshots and the report named the leak (`tests/c_oom.c`).
 
 ## At exit, on a signal, or as a snapshot (LeakSanitizer's design)
 
@@ -208,8 +243,10 @@ Python allocation: 2.8 s, 617 MB).
    still run: a thread parked inside the loader would hold the lock that call needs.
 1. **Park the other threads.** (For a snapshot, a thread asleep in a system call is left asleep:
    the park signal would end its `nanosleep`, `poll` or `epoll_wait` with EINTR, and a program
-   that does not retry, like Mojo's `sleep`, then runs on. Its stack pointer comes from
-   `/proc/self/task/<tid>/syscall`; its saved registers are not scanned.)
+   that does not retry, like Mojo's `sleep`, then runs on. Its stack pointer and its six argument
+   registers come from `/proc/self/task/<tid>/syscall` (`nr a1..a6 sp pc`): while it sleeps the
+   arguments live only in the kernel, and a buffer pointer there can be the only reference to a block.
+   Its callee-saved registers are not seen.)
     Each thread listed in `/proc/self/task` gets the park signal: the highest real-time signal from `SIGRTMAX-2` down that the program left at its default (a program's own handler is never replaced). The
    handler saves the thread's registers from its `ucontext` and waits until classification ends.
    A thread that blocks the signal is not signalled; its stack pointer comes from
@@ -241,8 +278,14 @@ appear as one VMA in `/proc/self/maps`. Scanning to the end of that VMA faults o
 stack's guard page; a copy stops at the first page that fails to read. Mappings skip unreadable
 pages and continue.
 
-GPU and pinned host blocks are never scanned, and nothing scanned can reach them: the HIP
-runtime's own tables point at every one of them. One left unfreed at exit is a direct leak.
+Device blocks are never read, and the HIP runtime's own tables point at every device and pinned host
+block, so only a pointer from outside the runtime (not from its writable segments, not from a block
+its own code allocated) proves the program still holds one: it then counts as reached. A device block
+nothing outside the runtime points at is a direct leak. A pinned host block is also read: when reached
+it is queued like a CPU block and copied with `process_vm_readv` (pinned pages may refuse the copy, and
+are skipped), so the block it alone points at is no leak; when it is lost, it is read in the INDIRECT
+pass and what only it held is an indirect leak (`tests/c_hostscan.c` against a mock runtime,
+`tests/hip_host.hip` against the real one).
 
 **Who holds it.** While the scan floods from the roots, the first time a block of a site is
 reached it records what reached it: the site of the block being scanned, or the root (the address

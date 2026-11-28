@@ -86,6 +86,12 @@ typedef struct { _Alignas(64) _Atomic int64_t k[8]; pend_t pend[16]; } slot_t;
 static slot_t lslot0[SLOTS], *lslot = lslot0;  // in the /dev/shm file once mapped
 static TLS int my_slot = -1;
 static TLS unsigned tick;
+// A thread's last capture: the raw frames, their kind and stream tag, and the stack id they gave.
+// One TLS pointer, memory from vm() in new_thread(): a TLS array would come out of glibc's static
+// surplus when attach loads the shim with dlopen.
+enum { MEMO_B = 4096 };
+typedef struct { uint32_t id, kind, d; uintptr_t tag; void *ips[DEPTH + 4]; } memo_t;
+static TLS memo_t *memo;
 // --gpu-timeline (1 sites, 2 streams, 4 frag): GPU/HOST rows skip the batch so the sampler reads
 // them current; each change is one {sample << 32 | id, live bytes} entry in tl
 static int tl_parts;
@@ -98,19 +104,25 @@ static void *vm(size_t n);
 // The stack goes back at thread exit (a key destructor): 10k short threads kept 10k mappings.
 static pthread_key_t alt_key;
 static pthread_once_t alt_once = PTHREAD_ONCE_INIT;
+// The key's value is the thread's memo page followed by its signal stack.
 static void alt_free(void *p) {
+  memo = 0;  // a later destructor of this thread may still allocate
   sigaltstack(&(stack_t){.ss_flags = SS_DISABLE}, 0);
-  syscall(SYS_munmap, p, 1 << 16);
+  syscall(SYS_munmap, p, MEMO_B + (1 << 16));
 }
 static void alt_init(void) { pthread_key_create(&alt_key, alt_free); }
 static void new_thread(void) {
   my_slot = atomic_fetch_add(&nslot, 1);
   stack_t a;
-  if (!sigaltstack(0, &a) && (a.ss_flags & SS_DISABLE) && (a.ss_sp = vm(1 << 16))) {
-    sigaltstack(&(stack_t){a.ss_sp, 0, 1 << 16}, 0);
+  char *m = 0;
+  if (!sigaltstack(0, &a) && (a.ss_flags & SS_DISABLE) && (m = vm(MEMO_B + (1 << 16)))) {
+    sigaltstack(&(stack_t){m + MEMO_B, 0, 1 << 16}, 0);
     pthread_once(&alt_once, alt_init);
-    pthread_setspecific(alt_key, a.ss_sp);
-  }
+    pthread_setspecific(alt_key, m);
+  } else if (gettid() == getpid()) {
+    m = vm(MEMO_B);  // the main thread: no key, since a key block's calloc re-enters an allocator holding its lock
+  } else m = 0;      // a thread with a signal stack of its own: no memo
+  memo = (memo_t *)m;
 }
 static void add_live(int kind, int64_t d) {
   if (my_slot < 0) new_thread();
@@ -293,6 +305,18 @@ static int unw_ready(void) {
 // capture counts itself on its slot's line; fork_lock raises forking and waits for every line to drain.
 static _Atomic int forking;
 static struct { _Alignas(64) _Atomic int n; } unw_in[256];
+// Index of the first frame whose address appeared earlier, else d: a 128-slot open-addressing set
+// of frame indexes (d <= DEPTH), one pass instead of comparing every pair.
+static inline int first_repeat(void **ips, int d) {
+  uint8_t t[128] = {0};
+  for (int i = 0; i < d; i++) {
+    unsigned h = (uint64_t)(uintptr_t)ips[i] * 0x9e3779b97f4a7c15ULL >> 57;
+    for (; t[h]; h = (h + 1) & 127)
+      if (ips[t[h] - 1] == ips[i]) return i;
+    t[h] = i + 1;
+  }
+  return d;
+}
 __attribute__((always_inline)) static inline uint32_t stack_raw(int kind);
 __attribute__((always_inline)) static inline uint32_t stack_id(int kind) {  // inlined: one less frame to unwind
   if (my_slot < 0) new_thread();
@@ -318,14 +342,30 @@ __attribute__((always_inline)) static inline uint32_t stack_raw(int kind) {
   int d = unw_backtrace(buf, max + 4);                    // the Python line under torch's C++ even with --py
   while (d && (uintptr_t)*ips - self_lo < self_n) ips++, d--;  // our own frames
   if (d > max) d = max;
+#ifndef HT_OLD_STACK  // the same raw stack as this thread's last capture: its id, no cut and no intern
+  memo_t *m = memo;
+  if (m && m->d == (uint32_t)d && m->kind == (uint32_t)kind && m->tag == stream_tag && m->id && !memcmp(m->ips, ips, d * sizeof *ips))
+    return m->id;
+  if (m) m->id = 0, m->d = d, m->kind = kind, m->tag = stream_tag, memcpy(m->ips, ips, d * sizeof *ips);
+#endif
   // a stack ends before the first return address it repeats: recursion (an interpreter loop
   // re-entered through C, as CPython does for every import and callback) adds no new site
+#ifdef HT_OLD_STACK
   for (int i = 1; i < d; i++)
     for (int j = 0; j < i; j++)
       if (ips[j] == ips[i]) { d = i; goto cut; }
 cut:;
+#else
+  d = first_repeat(ips, d);
+#endif
   if (stream_tag && d < max && ips + d < buf + DEPTH + 4) ips[d++] = (void *)(1ULL << 63 | stream_tag);
+#ifndef HT_OLD_STACK
+  uint32_t id = intern(ips, d, kind);
+  if (m) m->id = id;
+  return id;
+#else
   return intern(ips, d, kind);
+#endif
 }
 
 static void track(void *p, size_t n, int kind) {
@@ -716,14 +756,105 @@ static void timeline(uint64_t i) {
   { REAL((void *, int, void *), "hipMemPoolGetAttribute"); if (!r || r(pool, 5, &res) || r(pool, 7, &used)) return; }  // reserved, used
   tl_add(i, ~0u - 1, res > used ? res - used : 0, &last[4097]);
 }
+// Attached to a program on glibc malloc, the heap it held before attach is in no site, so the live column
+// is mallinfo2's whole heap plus the host and mmap bytes heaptide tracks (flag bit 2 here, bit 10 of the
+// file's). mallinfo2 walks every free chunk: a call over 2 ms is made every k-th tick, k = its cost / 2 ms.
+typedef struct { size_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost; } mi_t;
+static mi_t (*heap_mi)(void);
+static int heap_mode, heap_skip;
+static uint64_t heap_val;
+static uint64_t heap_bytes(void) {
+  if (heap_skip-- > 1) return heap_val;
+  uint64_t t = now_ns();
+  mi_t m = heap_mi();
+  uint64_t dt = now_ns() - t;
+  heap_val = m.uordblks + m.hblkhd;
+  heap_skip = dt > 2000000 ? (int)(dt / 2000000 < 600 ? dt / 2000000 : 600) + 1 : 1;
+  return heap_val;
+}
 static void sample(void) {
   uint64_t i = nsamples;  // written, then counted: a reader never sees half a sample
   if (i >= MAXSAMPLES) return;
-  samples[i][0] = now_ns(); samples[i][1] = live_total(CPU) + live_total(HOST) + live_total(MMAP); samples[i][2] = live_total(GPU);
+  samples[i][0] = now_ns(); samples[i][1] = (heap_mi ? heap_bytes() : live_total(CPU)) + live_total(HOST) + live_total(MMAP); samples[i][2] = live_total(GPU);
   nsamples = i + 1;
   if (tl) timeline(i);
 }
 static void detach(void);
+// Near-limit snapshot (HEAPTIDE_SNAPSHOT_AT, a comma list of percents, default 85,95, 0 = off): a program the
+// OOM killer is about to take leaves no leak scan, so the sampler takes one snapshot the first time use
+// crosses each percent of the limit. Use is read every tick, the limit every 10th. Limit and use come from
+// HEAPTIDE_MEM_LIMIT (bytes) against this process's own RSS; else the tightest cgroup v2 level of
+// /proc/self/cgroup (memory.max against memory.current); else /proc/meminfo (MemTotal against
+// MemTotal - MemAvailable). All reads are raw: no malloc in the sampler.
+static int snap_at[8] = {85, 95}, nsnap_at = 2, snap_hit[8];
+static uint64_t env_lim, mem_lim;  // HEAPTIDE_MEM_LIMIT; the limit last read (0: none known)
+static unsigned snap_hold_ms;      // tests only (HEAPTIDE_TEST_SNAPHOLD_MS): a snapshot child lives on after its report
+static int mem_src;                // where use comes from: 1 own RSS, 2 cgroup, 3 meminfo
+static char cg_cur[640];           // memory.current of the tightest limited cgroup level
+static uint64_t file_u64(const char *path) { char b[64]; return slurp(path, b, sizeof b) > 0 ? strtoull(b, 0, 10) : 0; }  // "max" reads 0
+static uint64_t own_rss(void) {
+  char b[128], *s;
+  return slurp("/proc/self/statm", b, sizeof b) > 0 && (s = strchr(b, ' ')) ? strtoull(s + 1, 0, 10) * (uint64_t)sysconf(_SC_PAGESIZE) : 0;
+}
+static void meminfo(uint64_t *total, uint64_t *avail) {
+  char b[4096], *t, *a;
+  *total = *avail = 0;
+  if (slurp("/proc/meminfo", b, sizeof b) <= 0) return;
+  if ((t = strstr(b, "MemTotal:"))) *total = strtoull(t + 9, 0, 10) << 10;
+  if ((a = strstr(b, "MemAvailable:"))) *avail = strtoull(a + 13, 0, 10) << 10;
+}
+// the cgroup v2 level with the least room (memory.max - memory.current), its limit; 0 when no level has one
+static uint64_t cg_limit(char *cur) {  // cur: the path of that level's memory.current, 640 B
+  char b[4096], p[640], *c, *nl;
+  uint64_t best = 0, room = ~0ULL;
+  cur[0] = 0;
+  if (slurp("/proc/self/cgroup", b, sizeof b) <= 0 || !(c = strstr(b, "0::"))) return 0;
+  if ((nl = strchr(c, '\n'))) *nl = 0;
+  for (c += 3;; *strrchr(c, '/') = 0) {
+    snprintf(p, sizeof p, "/sys/fs/cgroup%s/memory.max", c);
+    uint64_t mx = file_u64(p);
+    if (mx) {
+      snprintf(p, sizeof p, "/sys/fs/cgroup%s/memory.current", c);
+      uint64_t cu = file_u64(p), r = mx > cu ? mx - cu : 0;
+      if (r < room) room = r, best = mx, snprintf(cur, 640, "%s", p);
+    }
+    if (!strrchr(c, '/')) break;
+  }
+  return best;
+}
+static void mem_limit_read(void) {
+  uint64_t t, a;
+  mem_lim = 0; mem_src = 0;
+  if (env_lim) mem_lim = env_lim, mem_src = 1;
+  else if ((mem_lim = cg_limit(cg_cur))) mem_src = 2;
+  else if (meminfo(&t, &a), t) mem_lim = t, mem_src = 3;
+}
+static uint64_t mem_use(void) {
+  uint64_t t, a;
+  if (mem_src == 1) return own_rss();
+  if (mem_src == 2) return file_u64(cg_cur);
+  meminfo(&t, &a);
+  return t > a ? t - a : 0;
+}
+// 1 when a snapshot should be taken now (the message is printed); the first crossing of each percent counts once
+static int near_limit(unsigned tk) {
+  if (!nsnap_at) return 0;
+  if (!(tk % 10)) mem_limit_read();
+  if (!mem_lim) return 0;
+  uint64_t use = mem_use();
+  int pct = 0;
+  for (int i = 0; i < nsnap_at; i++)
+    if (!snap_hit[i] && use * 100 >= (uint64_t)snap_at[i] * mem_lim) snap_hit[i] = 1, pct = snap_at[i] > pct ? snap_at[i] : pct;
+  if (!pct) return 0;
+  uint64_t rss = own_rss(), blocks = nmm, room = mem_lim > use ? mem_lim - use : 0;
+  for (int i = 0; i < SHARDS; i++) blocks += live[i].n;
+  const char *why = rss < mem_lim / 4 ? "this process holds under a quarter of the limit"
+                  : child > 0 ? "the previous snapshot is still running"
+                  : blocks * 42 > room / 2 ? "its scan would need more than half of the room left" : 0;
+  if (why) dprintf(2, "heaptide: memory at %d%% of the limit: snapshot skipped, %s\n", pct, why);
+  else dprintf(2, "heaptide: memory at %d%% of the limit: snapshot\n", pct);
+  return !why;
+}
 static void *sampler(void *a) {
   (void)a;
   guard = 1;
@@ -736,6 +867,7 @@ static void *sampler(void *a) {
   struct stat st;
 #define MTIME(old) (!stat(trig, &st) ? st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec : (old))
   int64_t seen = MTIME(0);  // a request from before this process started is not its own
+  unsigned tk = 0;
   for (uint64_t next = now_ns() + snap_ns; !stop;) {
     sample();
     shm_maps();
@@ -744,6 +876,8 @@ static void *sampler(void *a) {
     if (child > 0 && syscall(SYS_wait4, child, 0, WNOHANG | __WCLONE, 0) == child) child = 0;
     int64_t m = MTIME(seen);
     if (child <= 0 && ((snap_ns && now_ns() >= next) || m != seen)) seen = m, py_snap(), report(0), next = now_ns() + snap_ns;
+    else if (near_limit(tk)) py_snap(), report(0), next = now_ns() + snap_ns;
+    tk++;
     nanosleep(&d, 0);
   }
   return 0;
@@ -818,10 +952,11 @@ static void scan(const char *b, const char *e, uint64_t bit) {
       ent_t *x = (ent_t *)r[j]->v;
       // GPU/host blocks are never roots-reachable: the HIP runtime's own tables point at all of them
       if (w[j] < x->k + (x->v >> SIZE_SHIFT) && !(x->v & (REACH | INDIRECT)) && !heap(x->v)) {
-        // device memory: held, never read, so never queued
+        // device memory: held, never read, so never queued; pinned host memory is read like any block
         if (bit == REACH && !rt_seg && !(cur && rt_stack(cur))) {
           x->v |= REACH;
           if (!held[x->v & (REACH - 1)]) held[x->v & (REACH - 1)] = cur ? cur : 1ULL << 63 | (uint64_t)wa[j];
+          if (rows[x->v & (REACH - 1)].kind == HOST) work[nwork++] = x;
         }
       } else if (w[j] < x->k + (x->v >> SIZE_SHIFT) && !(x->v & (REACH | INDIRECT)) && heap(x->v) && !binned(w[j], x)) {
         x->v |= bit; work[nwork++] = x;
@@ -855,7 +990,7 @@ static void scan_copy(uint64_t a, uint64_t e, uint64_t bit, int stop) {
 static void contents(uint64_t p, uint64_t v, uint64_t bit) {
   int k = rows[v & (REACH - 1)].kind;
   if (k == CPU) scan((char *)p, (char *)p + (v >> SIZE_SHIFT), bit);
-  if (k == MMAP) scan_copy(p, p + (v >> SIZE_SHIFT), bit, 0);
+  if (k == MMAP || k == HOST) scan_copy(p, p + (v >> SIZE_SHIFT), bit, 0);  // host: pinned pages may refuse the copy
 }
 static void flood(uint64_t bit) {
   uint64_t root = cur;  // the root being scanned (0 a global, 1<<62 a thread): restored for the next word
@@ -955,9 +1090,10 @@ static void attach(void) {
   // PartitionAlloc, a jemalloc or tcmalloc build export malloc): RTLD_NEXT from a library loaded
   // RTLD_LOCAL finds libc's, and a block allocated before attach then reached libc's free (abort).
   scope = RTLD_DEFAULT; r_malloc = 0; resolve();
-  typedef struct { size_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost; } mi_t;
   mi_t (*mi)(void) = r_dlsym(RTLD_DEFAULT, "mallinfo2"), m;
   if (mi) m = mi(), H->pre_b = m.uordblks + m.hblkhd;  // glibc 2.33+; a program on its own allocator reads ~0
+  Dl_info dm, di;  // samples read mallinfo2 only when malloc is glibc's: the program's own allocator is not in it
+  if (mi && dladdr((void *)r_malloc, &dm) && dladdr((void *)mi, &di) && dm.dli_fbase == di.dli_fbase) heap_mi = mi, heap_mode = 1;
   char *maps = vm(1 << 20);  // only when attached: a static buffer cost every program 2 MB resident
   if (!maps) return;
   slurp("/proc/self/maps", maps, 1 << 20);
@@ -1038,7 +1174,7 @@ static int park_sig(void) {
 }
 // 1 when every other thread is parked or, for a snapshot, asleep in a system call: a signal would
 // end that sleep early (nanosleep, poll, epoll_wait return EINTR), so such a thread is read from
-// /proc instead (stack pointer only: its saved registers are not scanned)
+// /proc instead (its stack pointer and the six argument registers; a callee-saved register is not seen)
 static int sent, asleep;  // the last stop_threads: signalled, and asleep in a system call (read from /proc)
 static int stop_threads(int snap) {
   int sig = park_sig();
@@ -1063,7 +1199,10 @@ static int stop_threads(int snap) {
     if (!thr[i].sp) {  // "nr a1..a6 sp pc" while blocked in a syscall; read now, a snapshot child cannot
       snprintf(path, sizeof path, "/proc/self/task/%d/syscall", thr[i].tid);
       char *f = slurp(path, buf, sizeof buf) > 0 ? buf : 0;
-      for (int k = 0; f && k < 7; k++) f = strchr(f + 1, ' ');
+      for (int k = 0; f && k < 7; k++) {
+        f = strchr(f + 1, ' ');
+        if (f && k < 6) thr[i].regs[k] = strtoull(f + 1, 0, 16);  // the six arguments: scan_threads reads the whole array
+      }
       thr[i].sp = f ? strtoull(f + 1, 0, 16) : 0;
     }
   return parked + asleep == nthr;
@@ -1139,6 +1278,12 @@ static void report(int final) {
     guard = g; atomic_flag_clear(&reporting); return;
   }
   if (!final && !child && shm) syscall(SYS_mmap, shm, shm_n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, shm_fd, 0);  // its own copy
+  if (!final && !child) {  // the OOM killer takes the snapshot before the program
+    int f = open("/proc/self/oom_score_adj", O_WRONLY);
+    ssize_t k = f >= 0 ? write(f, "1000", 4) : 0;
+    if (f >= 0) close(f);
+    (void)k;
+  }
   if (final || !child) flush_all();  // the snapshot fork flushes its copy; in place, the batches stay with their owners
   peak_check(1);  // growth after the last 1% step; after the flush, so batched rows count
   // every block: live-table entries, plus mmap blocks in a side array (never put in the table)
@@ -1215,7 +1360,7 @@ static void report(int final) {
   flood(REACH);
   cur = 1ULL << 62; int scanned = scan_threads(); cur = 0;
   for (size_t i = 0; i < na; i++)
-    if (!(all[i]->v & (REACH | INDIRECT)) && heap(all[i]->v)) contents(all[i]->k, all[i]->v, INDIRECT), flood(INDIRECT);
+    if (!(all[i]->v & (REACH | INDIRECT)) && rows[all[i]->v & (REACH - 1)].kind != GPU) contents(all[i]->k, all[i]->v, INDIRECT), flood(INDIRECT);
   uint64_t *direct = vm((n + 1) * 24), *indirect = direct + n + 1, *blocks = indirect + n + 1, sum[3] = {0};
   if (!direct) goto nomem;
   for (size_t i = 0; i < na; i++) {
@@ -1241,9 +1386,10 @@ static void report(int final) {
     // header that disagrees with the sections shifts every offset after them
     uint64_t nips_w = ips_used, nsmp_w = nsamples;
     uint64_t hdr[8] = {0x4544495450414548ULL /* "HEAPTIDE" */, (uint64_t)pid, n, nips_w, nsmp_w, (uint64_t)every_ms,
-                       7 | (tl ? 8 : 0) | (attached ? 16 : 0) | 32 | (is_root ? 64 : 0) | 128 | (pm_pid ? 256 : 0) | (attached ? 512 : 0) /* leaked block counts, retention,
+                       7 | (tl ? 8 : 0) | (attached ? 16 : 0) | 32 | (is_root ? 64 : 0) | 128 | (pm_pid ? 256 : 0) | (attached ? 512 : 0) | (heap_mode ? 1024 : 0) /* leaked block counts, retention,
                        timeline, then maps text; attached; the command line after the maps; root; the drop count last; ended
-                       without a report (written afterwards from the /dev/shm tables: no leak scan); bytes in use before attach */, 0};
+                       without a report (written afterwards from the /dev/shm tables: no leak scan); bytes in use before attach; the samples are the
+                       whole heap (mallinfo2) */, 0};
     wr(fd, hdr, sizeof hdr);
     wr(fd, ips_arena, nips_w * 8);
     wr(fd, rows + 1, n * sizeof(row_t));
@@ -1275,7 +1421,10 @@ static void report(int final) {
           final ? "" : "snapshot ", pid, sum[0], sum[1], live_total(CPU), live_total(GPU), live_total(HOST), live_total(MMAP), sum[2], n,
           scanned, nthr, outdir, pid);
   if (ndropped) dprintf(2, "heaptide: WARN pid=%d stack table full: %lu allocations on new stacks merged into one unnamed site the report leaves out\n", pid, (unsigned long)ndropped);
-  if (!final && !child) _exit(0);  // the snapshot fork
+  if (!final && !child) {  // the snapshot fork
+    if (snap_hold_ms) nanosleep(&(struct timespec){snap_hold_ms / 1000, (long)(snap_hold_ms % 1000) * 1000000}, 0);
+    _exit(0);
+  }
   finished = final;
   unvm(segs, 4096 * 16); unvm(all, (total + 1) * 8); unvm(mmv, (nmm + nd + 1) * 16);
   unvm(was, total + 1); unvm(work, (na + 1) * 8); unvm(starts, (na + 1) * 16); unvm(top, (ntop + 1) * 8); unvm(top2, (ntop / RUN + 1) * 8);
@@ -1389,27 +1538,12 @@ static uint32_t py_site(void) {
   return e[1];
 }
 static uint64_t py_drop_n, py_drop_b;
-// MemAvailable, or this cgroup's memory.max minus its usage when that is smaller (0: unknown)
+// MemAvailable, or the tightest cgroup level's memory.max minus its usage when that is smaller (0: unknown)
 static size_t avail_bytes(void) {
-  char b[4096], p[512]; ssize_t k; size_t av = 0;
-  int fd = open("/proc/meminfo", O_RDONLY);
-  if (fd >= 0 && (k = read(fd, b, sizeof b - 1)) > 0) { b[k] = 0; char *m = strstr(b, "MemAvailable:"); if (m) av = strtoull(m + 13, 0, 10) << 10; }
-  if (fd >= 0) close(fd);
-  if ((fd = open("/proc/self/cgroup", O_RDONLY)) >= 0 && (k = read(fd, b, sizeof b - 1)) > 0) {
-    b[k] = 0; char *c = strstr(b, "0::"), *nl;
-    if (c && (nl = strchr(c, '\n'))) {
-      *nl = 0; uint64_t mx = 0, cur = 0;
-      snprintf(p, sizeof p, "/sys/fs/cgroup%s/memory.max", c + 3);
-      int f = open(p, O_RDONLY);
-      if (f >= 0 && (k = read(f, b + 2048, 64)) > 0) { b[2048 + k] = 0; mx = strtoull(b + 2048, 0, 10); }  // "max" reads 0
-      if (f >= 0) close(f);
-      snprintf(p, sizeof p, "/sys/fs/cgroup%s/memory.current", c + 3);
-      if ((f = open(p, O_RDONLY)) >= 0 && (k = read(f, b + 2048, 64)) > 0) { b[2048 + k] = 0; cur = strtoull(b + 2048, 0, 10); }
-      if (f >= 0) close(f);
-      if (mx > cur && (!av || mx - cur < av)) av = mx - cur;
-    }
-  }
-  if (fd >= 0) close(fd);
+  char path[640];
+  uint64_t total, av, mx = cg_limit(path), cur = mx ? file_u64(path) : 0;
+  meminfo(&total, &av);
+  if (mx > cur && (!av || mx - cur < av)) av = mx - cur;
   return av;
 }  // blocks the capped live table had no room for
 static void py_track(void *p, size_t n) {
@@ -1639,7 +1773,7 @@ static void postmortem(const char *path) {
   maxstacks = h.maxstacks; ips_cap = h.ips_cap;
   if (!shm_map(fd) || !(mm = cold((size_t)sizeof(map_t) << 20)) || !(rs = cold((size_t)sizeof(map_t) << 20)) || !(dn = cold((size_t)sizeof(map_t) << 20))) _exit(2);
   snprintf(shm_path, sizeof shm_path, "%s", path);
-  pm_pid = H->pid; every_ms = H->every_ms; is_root = H->flags & 1; attached = !!(H->flags & 2);
+  pm_pid = H->pid; every_ms = H->every_ms; is_root = H->flags & 1; attached = !!(H->flags & 2); heap_mode = !!(H->flags & 4);
   snprintf(outdir, sizeof outdir, "%s", H->out);
   report(1);
   _exit(0);
@@ -1692,7 +1826,7 @@ __attribute__((constructor)) static void init(void) {
   if ((e = getenv("HEAPTIDE_OUT"))) snprintf(outdir, sizeof outdir, "%s", e);
   if (shm) {  // what a report written after this process is gone needs
     H->magic = 0x4544495450414548ULL; H->pid = getpid(); H->every_ms = every_ms; H->maxstacks = maxstacks; H->ips_cap = ips_cap;
-    H->flags = is_root | attached << 1;
+    H->flags = is_root | attached << 1 | heap_mode << 2;
     H->pre_b = hdr0.pre_b;  // attach() ran before the file was mapped
     snprintf(H->out, sizeof H->out, "%s", outdir);
     ssize_t k = slurp("/proc/self/cmdline", H->cl, sizeof H->cl);
@@ -1707,6 +1841,13 @@ __attribute__((constructor)) static void init(void) {
   }
   if ((e = getenv("HEAPTIDE_GPU_TIMELINE")) && (tl_parts = atoi(e) & 7)) tl = cold((size_t)MAXSAMPLES * 16);
   if ((e = getenv("HEAPTIDE_SNAPSHOT_EVERY")) && atof(e) > 0) snap_ns = (uint64_t)(atof(e) * 1e9);
+  if ((e = getenv("HEAPTIDE_MEM_LIMIT")) && atoll(e) > 0) env_lim = (uint64_t)atoll(e);
+  if ((e = getenv("HEAPTIDE_TEST_SNAPHOLD_MS")) && atoi(e) > 0) snap_hold_ms = atoi(e);
+  if ((e = getenv("HEAPTIDE_SNAPSHOT_AT"))) {  // a comma list of percents; 0 or none valid: off
+    nsnap_at = 0;
+    for (const char *q = e; q && nsnap_at < 8; q = strchr(q, ',') ? strchr(q, ',') + 1 : 0)
+      if (atoi(q) > 0 && atoi(q) <= 100) snap_at[nsnap_at++] = atoi(q);
+  }
   // report on the usual stop signals, only where the program kept the default (it may set its own later)
   struct sigaction sa = {.sa_handler = on_term, .sa_flags = SA_RESTART}, old;
   for (int sig = SIGHUP; sig <= SIGTERM; sig++)
