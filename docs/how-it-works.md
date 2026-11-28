@@ -180,7 +180,14 @@ it scans, so the OOM killer takes the child first. A run under `MemoryMax=256M` 
 The shim registers its exit handler first, so it runs after the program's own `atexit`
 handlers and static destructors. SIGTERM, SIGINT and SIGHUP get a handler that only sets a flag,
 where the program kept the default; the sampler thread then writes the report and re-raises the
-signal, so the process still dies of it. The sampler also writes snapshots: every
+signal, so the process still dies of it. The shim exports `sigaction` and `signal` so that a later
+request for `SIG_DFL` on those three signals keeps the handler (dash makes one at start-up, after the
+shim's constructor: Ubuntu's `/bin/sh`), and what the program reads back is `SIG_DFL`. It also exports
+`_exit` and `_Exit`, which write the final report first (dash leaves through `_exit()`, so no `atexit`
+handler ran in a shell root): a report the sampler has begun is waited for, a vfork child is skipped
+(other pid), and a handler that calls `_exit` while its own thread holds the report lock waits 3 s at
+most. Without the second hook the first is a race: 20 dash-root stops gave 13 `ENDED` banners (the root
+leaves as soon as its children are gone), with both, 0. The sampler also writes snapshots: every
 `--snapshot-every`, or when `OUT/snapshot` appears (`heaptide snapshot`, which then waits for a
 report newer than its request: the fork writes it after the trigger is gone). A snapshot is the same
 report of a copy: with the threads parked and their stack pointers read, the sampler forks with a

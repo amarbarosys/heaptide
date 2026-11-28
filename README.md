@@ -158,13 +158,18 @@ GPU targets need ROCm/HIP. Python mode hooks CPython's own allocators (no `trace
   traces the command alone; `--only NAME[,NAME]` traces only processes with those names (argv[0] basename).
 - Long-running processes: SIGTERM, SIGINT and SIGHUP write the report before the process dies of
   the signal (exit status unchanged), unless the program installed its own handler, which is left
-  alone (with `--py`, the PYTHON section is written too). `heaptide snapshot DIR` makes a running
+  alone (with `--py`, the PYTHON section is written too). A program that sets one of the three back to
+  `SIG_DFL` after start-up keeps heaptide's handler and reads `SIG_DFL` back: dash does that to SIGTERM
+  as it starts (its `setinteractive`), which is why a dash root once died of `heaptide stop` with no report.
+  A process that leaves through `_exit()` (dash always does) still writes its report first.
+  Neither applies to a process after `heaptide attach` (it hooks allocators only), to a statically
+  linked program, or to one that ends by a raw `exit_group` syscall; those fall under the next item. `heaptide snapshot DIR` makes a running
   process write its report now and returns once it is written (exit 1 after 60 s without one), and
   `--snapshot-every S` does it on a timer; `heaptide report DIR` then shows the latest one. A
   snapshot pauses the program only to fork it (10M live blocks: 15 ms) and scans the copy, which
   can cost up to the heap's size in memory while the program rewrites its pages; it is skipped if
   a thread cannot be parked.
-- A process that ends without its report (SIGKILL, the OOM killer, or `_exit()` as dash and Ubuntu's `sh` do)
+- A process that ends without its report (SIGKILL, the OOM killer, a raw `exit_group`, an attached dash)
   still gets one. The site tables live in a sparse file in `/dev/shm`, which outlives the process; the wrapper
   turns it into `heaptide.<pid>.bin` after the run, and `heaptide report DIR` does too (systemd stops a whole
   unit on OOM, the wrapper with it). The heap is gone by then, so there is no leak scan: the report says

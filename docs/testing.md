@@ -53,7 +53,7 @@ older CPU (it caught a report built for the build machine's CPU) and under WSL2 
 | generated `many.c` | 1001 leaking sites | report direct 1001 (1000 before) |
 | `c_reserve.c` | 16 MiB PROT_NONE reservation: one chunk committed and kept, one committed then decommitted, one committed and lost, one committed then returned with `madvise`, one returned then reused by a write | live mmap 2097152, direct 1052672 (1 MiB + the reused page) at `c_reserve.c:3` |
 | `c_next.c` | `dlsym(RTLD_NEXT, "malloc")` from the program, 4096 B lost through it | direct 4096 (0 when the hook is not a tail call) |
-| `c_signal.c` | a lost block, then SIGTERM / SIGINT; once with its own SIGTERM handler | report written, exit 143 / 130, direct 4096; own handler: exit 7 |
+| `c_signal.c` | a lost block, then SIGTERM / SIGINT; once with its own SIGTERM handler; once after `signal(SIGTERM, SIG_DFL)` and `sigaction(SIGTERM, SIG_DFL)` as dash does | report written, exit 143 / 130, direct 4096; own handler: exit 7; reset to default: exit 143, direct 4096, and the program reads `SIG_DFL` back |
 | `c_crash.c` | a lost block, then a NULL write / `abort()` / a stack overflow in a second thread; once with its own SIGSEGV handler | report written, exit 139 / 134 / 139, direct 4096; own handler: exit 9 |
 | `c_edge.c` | `realloc(p, 0)` (small and mmap-backed), `reallocarray` overflow, `dlsym("hipMalloc")` without HIP, 1 of 2 blocks lost, a reservation's middle page moved and grown, `mremap` over another mapping, a thread's pending updates at the peak, `ulimit -v 1G`, a path with a space | direct 0 / 0, errno 12, NULL, 1 leaked block, live_mmap 8192 / 8192, worker's 258048 B in PEAK, exit 0 with direct 64, source line shown |
 | `c_full.c` | 300 call sites under `HEAPTIDE_MAXSTACKS=100`: the stack table fills | stacks 99 (the counter stops at the limit), a `WARN ... stack table full` line from the shim and in the report, JSON `dropped_allocations` 201 |
@@ -86,7 +86,7 @@ older CPU (it caught a report built for the build machine's CPU) and under WSL2 
 | `py_deep.py` | a leak two Python calls deep, `--py-depth 2` | PYTHON site `py_deep.py:4 <- py_deep.py:6` |
 | `python -c` under `HEAPTIDE_PY_MEM=1` | 200,000 live tuples, the `--py` live table capped at 1 MiB | exit 0; PYTHON starts with `WARN untracked:` and names the cap (`capped at 1 MiB`) |
 | `skills/heaptide/scripts/ht.sh` | `run` on `c_leak`, `prove` against `/usr/bin/true`, `run` into a directory holding another file | the leak line `leak 100000 B cpu lose c_leak.c`; `100005 -> 0 B  lose c_leak.c`; the other file kept |
-| `c_kill.c` | 64 MiB at `big_alloc`, then `kill -9`; with an argument it leaves through `_exit()` | `ENDED WITHOUT A REPORT` in both; PEAK `67108864 cpu big_alloc c_kill.c`; no `/dev/shm/heaptide.*` left |
+| `c_kill.c` | 64 MiB at `big_alloc`, then `kill -9`; with an argument it leaves through `_exit()` | `kill -9`: `ENDED WITHOUT A REPORT`, PEAK `67108864 cpu big_alloc c_kill.c`; `_exit()`: a report with a summary line and no ENDED banner (the shim's `_exit` hook); no `/dev/shm/heaptide.*` left |
 | `c_kill.c`, report only | the c_kill dir plus a hand-made `last-snapshot/heaptide.<pid>.bin` | `ended_last_snapshot`: the banner shows `its last snapshot, with a leak scan, is kept: heaptide report DIR/last-snapshot` and JSON `"last_snapshot"`; without the dir neither is printed |
 | `c_attach.c` (bound) | the same attach run | `before attach:` line; JSON `before_attach_bytes` >= 520 (its holder and table) |
 | `hip_leak.hip` | 5 MiB of `hipMalloc` never freed | live GPU 5242880 at `hip_leak.hip:4` |
@@ -129,8 +129,14 @@ Two paths were also tested by removing them, to show the check can fail:
 | `c_oom off` | `HEAPTIDE_SNAPSHOT_AT=0`: no snapshot in 4 s |
 | `killsnap` | SIGKILL after a `--snapshot-every` snapshot: `DIR/last-snapshot` keeps its leak scan (`lose_ks` 40960 B direct), `DIR` still reports ENDED, no table left |
 | `stop_int_ignored` | the control: a shell's `&` job ignores SIGINT |
-| `stop_term` | `heaptide stop`: SIGTERM ends the server, exit 0, its report names `lose_srv` 40960 B |
-| `stop_deaf` | a server that ignores SIGTERM: exit 1, SIGKILL after `--grace 1`, `DIR/last-snapshot` names `lose_srv` 40960 B |
+| `stop_term` | `heaptide stop`: SIGTERM ends the server, exit 0, its report names `lose_srv` 40960 B and no process ENDED WITHOUT A REPORT; run under `sh` (dash on Ubuntu, bash on Arch), then as `stop_term_dash` and `stop_term_bash` |
+| `stop_deaf` | a server that ignores SIGTERM: exit 1, SIGKILL after `--grace 1`, `DIR/last-snapshot` names `lose_srv` 40960 B; same three root shells (`stop_deaf_dash`, `stop_deaf_bash`) |
+
+The `_dash` rows need `dash` on the machine: without it `t_cli.sh` prints a SKIP line and does not count them
+(Arch has no dash by default). The CI runner has it, and `tools/ci-local.sh` / the `ci-local` iTool run them in
+`ubuntu:24.04`. Before the shim fix, `sh` and `dash` failed there (`ended`, and `lose_srv_direct` in `stop_deaf`:
+the dash root died with no report, its snapshot went into `last-snapshot` and its stacks hid the server under
+QUIET); `bash` passed.
 | `stop_none` | `stop` on a DIR with no live process exits 2 |
 | `soak_grow` | `heaptide soak DIR --secs 1` on a growing server: a GROWN line naming `lose_grow`, exit 1 |
 | `soak_flat` | the same on a flat server: no line, exit 0 |

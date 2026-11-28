@@ -67,7 +67,7 @@ script). Set `HEAPTIDE=` to point elsewhere. Full flag list: [docs/api.md](../..
 - Build C/C++ with `-g`, Mojo with `-g1`; without symbols, sites stop at `[module+0xoffset]`.
 - `--gpu` for every Mojo GPU program (Mojo pools buffers otherwise: one block).
 - Short runs: `--every 20` under a few seconds, or GROWTH says `too short`.
-- SIGKILL, the OOM killer and `_exit()` still give a report (`ENDED WITHOUT A REPORT`: no leak scan,
+- SIGKILL and the OOM killer still give a report (`ENDED WITHOUT A REPORT`: no leak scan,
   PEAK names what it held). If the kill took the wrapper too, `heaptide report DIR` writes it.
 - heaptide does not queue GPU jobs: do not start a second one on a busy GPU.
 - Never attach to a browser in use; attached runs under-report by at most the `before attach:` bytes.
