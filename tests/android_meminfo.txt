@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 AMARBARO · amarbaro.org labs
+# A `dumpsys meminfo` capture (Fire TV Stick 4K, Android 11) that tests/run.sh replays through a stub adb.
 Applications Memory Usage (in Kilobytes):
 Uptime: 265518 Realtime: 265518
 
