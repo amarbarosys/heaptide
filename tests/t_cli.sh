@@ -98,6 +98,23 @@ expect soak_flat lines "$(grep -cE 'GROWN|NEW' "$w/cli_sf.txt" || true)" 0
 ./heaptide stop "$d" > /dev/null 2>&1 || true
 cli_clean "$d"
 
+# flag_depth: HEAPTIDE_DEPTH from --depth, 1..63, and the stacks of the report are cut to it
+d=$w/cli_depth; rc=0
+expect flag_depth export "$(./heaptide run --depth 3 --out "$d" -- sh -c 'echo $HEAPTIDE_DEPTH' 2>/dev/null || true)" 3
+for v in 0 x 64; do rc=0; ./heaptide run --depth "$v" --out "$d" -- true > /dev/null 2>&1 || rc=$?; expect flag_depth "reject_$v" "$rc" 2; done
+frames() { ./heaptide report "$1" --fail-on none --folded leaked 2>/dev/null | awk -F';' '{ if (NF - 2 > m) m = NF - 2 } END { print m + 0 }' || true; }
+./heaptide run --depth 2 --out "$d" -- build/demo > /dev/null 2>&1 || true
+f2=$(frames "$d")
+expect flag_depth frames_le_2 "$(( f2 >= 1 && f2 <= 2 ))" 1
+./heaptide run --out "$d" -- build/demo > /dev/null 2>&1 || true
+f0=$(frames "$d")
+expect flag_depth default_frames_gt_2 "$(( f0 > 2 ))" 1
+
+# flag_snapat: only the export is proved here (the shim's reading of it belongs to the shim checks)
+d=$w/cli_snapat
+expect flag_snapat export "$(./heaptide run --snapshot-at 50,90 --out "$d" -- sh -c 'echo $HEAPTIDE_SNAPSHOT_AT' 2>/dev/null || true)" 50,90
+for v in 120 x 50,; do rc=0; ./heaptide run --snapshot-at "$v" --out "$d" -- true > /dev/null 2>&1 || rc=$?; expect flag_snapat "reject_$v" "$rc" 2; done
+
 cli_clean
 if [[ -n ${alone:-} ]]; then
   if (( ${#fails[@]} )); then echo "FAIL ${#fails[@]}/$n ${fails[*]}"; exit 1; fi

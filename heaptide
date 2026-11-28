@@ -128,9 +128,9 @@ case "${1:-}" in
 esac
 out=.work/heaptide; py=0; pyd=1
 while [[ $# -gt 0 && $1 != -- ]]; do
-  case $1 in --py-depth|--every|--snapshot-every|--out|--gpu-timeline|--only)
+  case $1 in --py-depth|--every|--snapshot-every|--out|--gpu-timeline|--only|--depth|--snapshot-at)
     [[ $# -ge 2 && $2 != -- && $2 != --* ]] || { echo "FAIL heaptide: $1 needs a value" >&2; exit 2; }
-    [[ $1 == --out || $1 == --gpu-timeline || $1 == --only || $2 =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "FAIL heaptide: $1 takes a number, not $2" >&2; exit 2; } ;;
+    [[ $1 == --out || $1 == --gpu-timeline || $1 == --only || $1 == --snapshot-at || $2 =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "FAIL heaptide: $1 takes a number, not $2" >&2; exit 2; } ;;
   esac
   case $1 in
     # pooling allocators hand many buffers out of one device allocation: Mojo's and PyTorch's are off, so
@@ -140,6 +140,10 @@ while [[ $# -gt 0 && $1 != -- ]]; do
     --py) py=1 ;;
     --py-depth) pyd=$2; shift ;;
     --every) export HEAPTIDE_EVERY=$2; shift ;;
+    --depth) [[ $2 =~ ^[0-9]+$ ]] && (( 10#$2 >= 1 && 10#$2 <= 63 )) || { echo "FAIL heaptide: --depth takes 1..63, not $2" >&2; exit 2; }
+             export HEAPTIDE_DEPTH=$((10#$2)); shift ;;  # frames kept per call stack; wins over --py's default of 8
+    --snapshot-at) [[ $2 =~ ^[0-9]{1,2}(,[0-9]{1,2})*$ ]] || { echo "FAIL heaptide: --snapshot-at takes a comma list of percents 0..99 (0: off), not $2" >&2; exit 2; }
+                   export HEAPTIDE_SNAPSHOT_AT=$2; shift ;;
     --snapshot-every) export HEAPTIDE_SNAPSHOT_EVERY=$2; shift ;;
     --out) out=$2; shift ;;
     --no-children) export HEAPTIDE_NOCHILD=1 ;;  # only the command itself is traced
