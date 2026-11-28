@@ -14,6 +14,7 @@
 # | c_attheap bit10 | an attached `.bin` header has flag bit 10 (1024): the samples' live column is the whole heap |
 # | c_attheap first_sample | `c_attheap` held 8 MiB before attach: the first sample is at least 8000000 B |
 # | c_attheap flat | it replaced blocks for 1.5 s: max - min of the live column is under 1 MiB |
+# | c_attheap growth_pass | the report judges that attached run: `GROWTH  PASS ... (attached: whole glibc heap, mallinfo2)`, exit 0 under `--fail-on growth` |
 # | c_oom snapshot | `c_oom` at 90% of `HEAPTIDE_MEM_LIMIT=268435456`: a `snapshot pid=` line within 10 s, no `--snapshot-every` |
 # | c_oom lose | a copy of that directory reports `lose` with direct 655360 |
 # | c_oom child_oom_adj | the snapshot child's `oom_score_adj` reads 1000 (held with `HEAPTIDE_TEST_SNAPHOLD_MS`) |
@@ -86,6 +87,8 @@ lv=$(./build/heaptide_report "$w/c_attheap" --flame-data --fail-on none 2>/dev/n
 lv=${lv:-0 99999999999}  # no samples: both fail
 (( ${lv%% *} >= 8000000 )) && ok "c_attheap first_sample=${lv%% *}" || bad c_attheap "first_sample '${lv%% *}', want >= 8000000 ($w/c_attheap)"
 (( ${lv##* } < 1048576 )) && ok "c_attheap flat=${lv##* }" || bad c_attheap "flat: live column moved ${lv##* } B, want < 1 MiB ($w/c_attheap)"
+rc=0; ./build/heaptide_report "$w/c_attheap" --fail-on growth > "$w/c_attheap.txt" 2>&1 || rc=$?
+grep -qE "^GROWTH  PASS .*\(attached: whole glibc heap, mallinfo2\)$" "$w/c_attheap.txt" && (( rc == 0 )) && ok "c_attheap growth_pass" || bad c_attheap "growth_pass: rc=$rc ($w/c_attheap.txt)"
 
 # c_oom: a snapshot when the process nears its memory limit; the child dies first in an OOM kill
 cc -O0 -g -o build/c_oom tests/c_oom.c
