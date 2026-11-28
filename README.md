@@ -245,7 +245,11 @@ look for. Reproduce with `bench/vs_valgrind.sh` (2026-10-12, load 1.4, 3 runs ea
 That is still about 6x slower than no tool on an allocation-bound loop (load average 3 during the
 runs). The cost per call is spread out: unwinding about 37%, the live table about 15%, the per-site
 counters about 20%, the hook itself the rest (measured with the `HT_NO_UNWIND` build knob; keeping a
-thread's newest block out of the table gained 7% and was not kept). Python mode, on `bench/py_bench.py` (8M live objects, 17M allocations, bare 0.9 s / 569 MB):
+thread's newest block out of the table gained 7% and was not kept). On a deep stack the unwind was not
+the main cost: at 48 frames the pairwise repeated-address check took 52% of the time and the unwind
+33% (`perf`). The check is now one pass, and a thread's repeat of its last stack skips it and the
+hash: `bench/deep.sh`, 2M malloc/free of 64 B under 48 frames, 1.43 s -> 0.57 s at one site and
+1.45 s -> 0.85 s with two sites alternating. Python mode, on `bench/py_bench.py` (8M live objects, 17M allocations, bare 0.9 s / 569 MB):
 2.9 s / 849 MB, against memray `--trace-python-allocators` at 2.8 s / 617 MB (memray streams to a
 file, heaptide keeps a table). Before v0.1.5 it ran under `tracemalloc`: 30 s / 3.86 GB.
 
@@ -284,8 +288,11 @@ Claude Code: `~/.claude/skills/heaptide` or a project's `.claude/skills/heaptide
   shows its HIP bookkeeping as 792 B indirect, which goes when the buffer is freed. The ~170 KiB CPython used to show
   at exit was reached through interior pointers (an object pointer sits past its GC header) and
   is gone.
-- GPU and pinned host blocks are never scanned for pointers, because the HIP runtime's own
-  tables point at all of them. Any GPU or host block unfreed at exit counts as a direct leak.
+- GPU memory is never read for pointers, and the HIP runtime's own tables point at every device and
+  pinned host block, so a device block counts as held only when memory outside the runtime points
+  at it (a lost one is a direct leak, a held one is not). Pinned host blocks are read like CPU
+  blocks: what a reached one points at is no leak, and what only a lost one points at is an indirect
+  leak (checked against a mock runtime and the real one: `tests/c_hostscan.c`, `tests/hip_host.hip`).
 - A `PROT_NONE` reservation counts only the parts `mprotect` commits, each as a block at the
   `mprotect` call; `mprotect(PROT_NONE)` decommits. After `madvise(MADV_DONTNEED|MADV_FREE)`
   only the pages resident at report time count. A reservation moved with `mremap` is followed.
@@ -298,10 +305,14 @@ Claude Code: `~/.claude/skills/heaptide` or a project's `.claude/skills/heaptide
 - Mojo allocates through a tcmalloc bundled in its runtime, which no malloc hook sees. heaptide
   flips the runtime's own sanitizer switch at start, so a Mojo program under heaptide allocates
   from libc instead: its blocks are tracked like C ones (a grammar test: 2.1 s bare, 1.9 s with
-  the switch alone, 4.0 s profiled), and the tcmalloc arena is never mapped.
+  the switch alone, 4.0 s profiled), and the tcmalloc arena is never mapped. On deep stacks the
+  profiled run costs more: `bench/mojo_alloc.mojo` (40 distinct frames, 1M List and 1M String
+  allocations) takes 0.05 s bare and 0.77 s profiled (1.16 s before the stack cut became one pass),
+  max RSS 10.4 MB bare and 12.6 MB profiled.
 - A snapshot never signals a thread that is asleep in a system call (a signal would end its
-  `nanosleep`/`poll` early): its stack is scanned from `/proc`, but its saved registers are not,
-  so a block held only in such a register shows as leaked in that snapshot (never at exit).
+  `nanosleep`/`poll` early): its stack and its six argument registers (`rdi`, `rsi`, `rdx`, `r10`,
+  `r8`, `r9`, read from `/proc/<tid>/syscall`) are scanned, but its callee-saved registers are not,
+  so a block held only in one of those shows as leaked in that snapshot (never at exit).
 - Under `--py` with Python 3.12 or newer, native and GPU sites name the Python function that
   made them (`... <- ffi_call_int <- py::load_weights train.py`): heaptide starts Python with
   `-X perf`, whose per-function stubs are ordinary native frames, and names them from
