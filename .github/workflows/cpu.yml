@@ -10,12 +10,23 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev procps gdb heaptrack clang libclang-rt-18-dev llvm libunwind-dev python3-numpy python3-venv nodejs jq
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev procps gawk gdb heaptrack clang libclang-rt-18-dev llvm libunwind-dev python3-numpy python3-venv nodejs jq
       - name: Install Mojo
         run: python3 -m venv .venv && .venv/bin/pip install --quiet mojo==1.2.0
       - name: Test
         run: tests/run.sh --cpu 2>&1 | tee ci.log
         shell: bash
+      - name: Keep the failing run's files
+        if: failure()   # a flake that passes on the rerun must leave its evidence (reports, logs, tables) behind
+        uses: actions/upload-artifact@v4
+        with:
+          name: tests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ci.log
+            .work/tests*
+          include-hidden-files: true   # .work starts with a dot
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Badge
         if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true   # a failed badge write must not turn CI red
