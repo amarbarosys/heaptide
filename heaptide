@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 AMARBARO · amarbaro.org labs
-# heaptide run [--gpu] [--py] [--py-depth N] [--every MS] [--snapshot-every S] [--gpu-timeline all|sites,streams,frag]
+# heaptide run [--gpu] [--py] [--py-depth N] [--depth N] [--every MS] [--snapshot-every S] [--snapshot-at LIST] [--gpu-timeline all|sites,streams,frag]
 #              [--no-children | --only NAME[,NAME]] [--out DIR] -- CMD...
 # heaptide report DIR [args]  (--supp FILE, --no-default-supp: report/default.supp drops the ROCm runtime's one-time allocations; --kernels TRACE.csv: GPU SCRATCH lists only the kernels a rocprofv3 trace dispatched; a GPU timeline prints GPU SCRATCH, the AMD scratch behind "held beyond live blocks", docs/scratch.md; Mojo sites name the function, -g1 adds file:line)   |   heaptide snapshot DIR [--label NAME] (every running process writes a report now; NAME keeps them in DIR/NAME)
 # heaptide attach PID [--out DIR]   (a running process: gdb loads heaptide into it; root under Yama 1)
 # heaptide detach DIR   (a last snapshot, then the process runs on untracked: no restart)
+# heaptide stop DIR [--grace S]   (a snapshot, SIGTERM to every traced process with the root last, SIGKILL after S s; exit 1: some needed it, their last snapshot is in DIR/last-snapshot)
+# heaptide soak DIR --secs N [--fail-on new|grown|none]   (snapshot soak-a, sleep N, snapshot soak-b, diff: a verdict for a process that never ends)
+# heaptide split-debug BIN   (BIN.debug takes the debug info; BIN is stripped, with a debuglink: the report keeps the lines)
 # heaptide flame DIR [-o OUT.html] [--open]   (an interactive flame graph, one offline HTML file)
 # heaptide diff BASE_DIR NEW_DIR [--fail-on new|grown|none] [--json] [--top N]   (exit 1: a new leak site)
 # heaptide android PKG [--serial S] [--secs N] [--every S] [--out DIR]   (an Android package's memory over time via adb, no root; android-diff DIR_A DIR_B)
@@ -15,9 +18,17 @@ here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 # in /dev/shm; write its report into DIR now. Called after a run and by report, for when the kill took the
 # wrapper too (systemd stops a whole unit on OOM)
 recover() {
-  local f out; out=$(readlink -f "$1")
+  local f k out p; out=$(readlink -f "$1")
   for f in /dev/shm/heaptide."$(id -u)".*; do
     [[ -f $f ]] && ! kill -0 "${f##*.}" 2>/dev/null && head -c 8192 "$f" | grep -qaF -- "$out" || continue
+    # the post-mortem writer replaces DIR/heaptide.PID.bin, which may be the last --snapshot-every snapshot
+    # with its leak scan: a hard link keeps that file (rename() swaps the directory entry, not the inode)
+    p=${f##*.}
+    if [[ -e $out/heaptide.$p.bin ]]; then
+      mkdir -p "$out/last-snapshot"
+      for k in "heaptide.$p.bin" "py.$p.txt" "pyheld.$p.txt" "perf.$p.map"; do [[ ! -e $out/$k ]] || ln -f "$out/$k" "$out/last-snapshot/$k"; done
+      echo "heaptide: $p ended without a report; its last snapshot (with a leak scan) is kept in $1/last-snapshot" >&2
+    fi
     HEAPTIDE_POSTMORTEM=$f LD_PRELOAD="$here/build/libheaptide.so" /usr/bin/true || echo "heaptide: FAIL post-mortem report from $f" >&2
     rm -f "$f"
   done
@@ -79,15 +90,58 @@ case "${1:-}" in
           grep -q '^\$3 = (void \*) 0x[1-9a-f]' <<<"$r" || { echo "FAIL heaptide: attach to $2 failed (Yama ptrace_scope $(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo ?): run it with sudo, or as the process's parent)" >&2
             grep -iE 'ptrace|denied|error|No symbol' <<<"$r" | head -3 >&2; exit 2; }
           echo "heaptide: attached to $2; heaptide snapshot $o, or the report at its exit" >&2; exit 0 ;;
+  stop) use="FAIL heaptide: stop DIR [--grace S]"; [[ -d ${2:-} ]] || { echo "$use" >&2; exit 2; }
+        d=$2; g=30; shift 2
+        if (( $# )); then [[ $# == 2 && $1 == --grace && $2 =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "$use" >&2; exit 2; }; g=$2; fi
+        out=$(readlink -f "$d"); live=()
+        for f in /dev/shm/heaptide."$(id -u)".*; do  # the live processes whose table names DIR (DIR is a line of its own in the header)
+          [[ -f $f ]] || continue; kill -0 "${f##*.}" 2>/dev/null || continue
+          h=$(head -c 8192 "$f" | tr '\0' '\n'); ! grep -qxF -- "$out" <<<"$h" || live+=("${f##*.}")
+        done
+        (( ${#live[@]} )) || { echo "FAIL heaptide: stop: no live process traced into $d" >&2; exit 2; }
+        "$here/heaptide" snapshot "$d" || echo "heaptide: warning: no snapshot taken before the stop" >&2  # the safety net for a SIGKILL
+        r=$(cat "$d/root" 2>/dev/null || true)
+        for p in "${live[@]}"; do [[ $p == "$r" ]] || kill -TERM "$p" 2>/dev/null || true; done
+        for p in "${live[@]}"; do [[ $p != "$r" ]] || kill -TERM "$p" 2>/dev/null || true; done  # the root last
+        left=("${live[@]}"); n=$(awk -v s="$g" 'BEGIN { print int(s * 10) }')
+        for ((i = 0; ; i++)); do
+          alive=(); for p in "${left[@]}"; do ! kill -0 "$p" 2>/dev/null || alive+=("$p"); done; left=("${alive[@]}")
+          (( ${#left[@]} && i < n )) || break; sleep 0.1
+        done
+        killed=${#left[@]}
+        if (( killed )); then
+          kill -KILL "${left[@]}" 2>/dev/null || true
+          for ((i = 0; i < 50; i++)); do alive=0; for p in "${left[@]}"; do ! kill -0 "$p" 2>/dev/null || alive=1; done; (( alive )) || break; sleep 0.1; done
+        fi
+        recover "$d"
+        if (( killed )); then echo "heaptide: $killed processes needed SIGKILL: no leak scan at the end; the snapshot taken at stop is in $d/last-snapshot" >&2; exit 1; fi
+        echo "heaptide: stopped; report with: heaptide report $d" >&2; exit 0 ;;
+  soak) use="FAIL heaptide: soak DIR --secs N [--fail-on new|grown|none]"
+        [[ -d ${2:-} && ${3:-} == --secs && ${4:-} =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "$use" >&2; exit 2; }
+        d=$2; s=$4; f=grown; shift 4
+        if (( $# )); then [[ $# == 2 && $1 == --fail-on && $2 =~ ^(new|grown|none)$ ]] || { echo "$use" >&2; exit 2; }; f=$2; fi
+        # a verdict by diff for a process that never ends: two labelled snapshots N seconds apart
+        "$here/heaptide" snapshot "$d" --label soak-a || { echo "FAIL heaptide: soak: the first snapshot failed" >&2; exit 1; }
+        sleep "$s"
+        "$here/heaptide" snapshot "$d" --label soak-b || { echo "FAIL heaptide: soak: the second snapshot failed" >&2; exit 1; }
+        exec "$here/heaptide" diff "$d/soak-a" "$d/soak-b" --fail-on "$f" ;;
+  split-debug) [[ -f ${2:-} && $# == 2 ]] || { echo "FAIL heaptide: split-debug BIN" >&2; exit 2; }
+        b=$2; oc=$(command -v objcopy || command -v llvm-objcopy || true)
+        [[ -n $oc ]] || { echo "FAIL heaptide: split-debug needs objcopy or llvm-objcopy" >&2; exit 2; }
+        s0=$(stat -c %s "$b")
+        # the lines stay findable: the report's symbolizer follows .gnu_debuglink to BIN.debug next to BIN
+        { "$oc" --only-keep-debug "$b" "$b.debug" && "$oc" --strip-debug "$b" && "$oc" --add-gnu-debuglink="$b.debug" "$b"; } ||
+          { echo "FAIL heaptide: split-debug: $oc failed on $b" >&2; exit 1; }
+        echo "heaptide: split-debug: $b $s0 B before; after $(stat -c %s "$b") B, and $b.debug $(stat -c %s "$b.debug") B (keep it next to $b)" >&2; exit 0 ;;
   android|android-diff) exec "$here/scripts/heaptide-android" "$@" ;;  # an Android package's memory over time, no root
   run) shift ;;
-  *) echo "usage: heaptide run [--gpu] [--py] [--py-depth N] [--every MS] [--snapshot-every S] [--gpu-timeline PARTS] [--no-children | --only NAME[,NAME]] [--out DIR] -- CMD... | heaptide report DIR [--json] [--top N] | heaptide snapshot DIR [--label NAME] | heaptide diff BASE NEW [--fail-on new|grown|none] | heaptide attach PID [--out DIR] | heaptide detach DIR | heaptide flame DIR [-o OUT.html] [--open]" >&2; exit 2 ;;
+  *) echo "usage: heaptide run [--gpu] [--py] [--py-depth N] [--depth N] [--every MS] [--snapshot-every S] [--snapshot-at LIST] [--gpu-timeline PARTS] [--no-children | --only NAME[,NAME]] [--out DIR] -- CMD... | heaptide report DIR [--json] [--top N] | heaptide snapshot DIR [--label NAME] | heaptide diff BASE NEW [--fail-on new|grown|none] | heaptide attach PID [--out DIR] | heaptide detach DIR | heaptide stop DIR [--grace S] | heaptide soak DIR --secs N [--fail-on new|grown|none] | heaptide split-debug BIN | heaptide flame DIR [-o OUT.html] [--open]" >&2; exit 2 ;;
 esac
 out=.work/heaptide; py=0; pyd=1
 while [[ $# -gt 0 && $1 != -- ]]; do
-  case $1 in --py-depth|--every|--snapshot-every|--out|--gpu-timeline|--only)
+  case $1 in --py-depth|--every|--snapshot-every|--out|--gpu-timeline|--only|--depth|--snapshot-at)
     [[ $# -ge 2 && $2 != -- && $2 != --* ]] || { echo "FAIL heaptide: $1 needs a value" >&2; exit 2; }
-    [[ $1 == --out || $1 == --gpu-timeline || $1 == --only || $2 =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "FAIL heaptide: $1 takes a number, not $2" >&2; exit 2; } ;;
+    [[ $1 == --out || $1 == --gpu-timeline || $1 == --only || $1 == --snapshot-at || $2 =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "FAIL heaptide: $1 takes a number, not $2" >&2; exit 2; } ;;
   esac
   case $1 in
     # pooling allocators hand many buffers out of one device allocation: Mojo's and PyTorch's are off, so
@@ -97,6 +151,10 @@ while [[ $# -gt 0 && $1 != -- ]]; do
     --py) py=1 ;;
     --py-depth) pyd=$2; shift ;;
     --every) export HEAPTIDE_EVERY=$2; shift ;;
+    --depth) [[ $2 =~ ^[0-9]+$ ]] && (( 10#$2 >= 1 && 10#$2 <= 63 )) || { echo "FAIL heaptide: --depth takes 1..63, not $2" >&2; exit 2; }
+             export HEAPTIDE_DEPTH=$((10#$2)); shift ;;  # frames kept per call stack; wins over --py's default of 8
+    --snapshot-at) [[ $2 =~ ^[0-9]{1,2}(,[0-9]{1,2})*$ ]] || { echo "FAIL heaptide: --snapshot-at takes a comma list of percents 0..99 (0: off), not $2" >&2; exit 2; }
+                   export HEAPTIDE_SNAPSHOT_AT=$2; shift ;;
     --snapshot-every) export HEAPTIDE_SNAPSHOT_EVERY=$2; shift ;;
     --out) out=$2; shift ;;
     --no-children) export HEAPTIDE_NOCHILD=1 ;;  # only the command itself is traced
@@ -112,7 +170,7 @@ done
 [[ $# -gt 0 ]] || { echo "FAIL heaptide: no command" >&2; exit 2; }
 mkdir -p "$out"; export HEAPTIDE_OUT=$(readlink -f "$out"); unset HEAPTIDE_ROOT
 # a reused DIR: an earlier run's files would join this run's report; other files stay
-rm -f "$out/root" "$out"/heaptide.*.bin "$out"/py.*.txt "$out"/pyheld.*.txt
+rm -f "$out/root" "$out"/heaptide.*.bin "$out"/py.*.txt "$out"/pyheld.*.txt; rm -rf "$out/last-snapshot"
 if (( py )); then
   export HEAPTIDE_PY=1
   [[ $(basename "$1") == python* ]] || { echo "FAIL heaptide: --py needs a python command" >&2; exit 2; }

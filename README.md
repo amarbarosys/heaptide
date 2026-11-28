@@ -12,12 +12,15 @@ LeakSanitizer's. It also sees HIP device and pinned host memory, Mojo's GPU buff
 which no other leak tool we know of covers on ROCm.
 
 ```
-heaptide run [--gpu] [--py] [--py-depth N] [--every MS] [--snapshot-every S] [--gpu-timeline PARTS]
-             [--no-children | --only NAME[,NAME]] [--out DIR] -- CMD...
+heaptide run [--gpu] [--py] [--py-depth N] [--depth N] [--every MS] [--snapshot-every S] [--snapshot-at LIST]
+             [--gpu-timeline PARTS] [--no-children | --only NAME[,NAME]] [--out DIR] -- CMD...
 heaptide snapshot DIR [--label NAME]                   every traced process writes its report now (NAME keeps them in DIR/NAME)
 heaptide diff BASE NEW [--fail-on new|grown|none] [--json] [--top N]   exit 1 on a new leak site
 heaptide attach PID [--out DIR]                        a running process, no restart (gdb; sudo under Yama 1)
 heaptide detach DIR                                    a last snapshot, then the process runs on untracked
+heaptide stop DIR [--grace S]                          SIGTERM every traced process, root last, then SIGKILL after S s; a snapshot first
+heaptide soak DIR --secs N [--fail-on new|grown|none]  two snapshots N s apart, then diff (a verdict for a process that never ends)
+heaptide split-debug BIN                               debug info into BIN.debug: BIN at its plain size, the lines stay in the report
 heaptide flame DIR [-o OUT.html] [--open]              every call path as an interactive flame graph, one offline page
 heaptide report DIR [--json] [--top N] [--per N] [--supp FILE] [--no-default-supp] [--fail-on any|leaks|growth|none]
                     [--growth-limit MIB] [--folded leaked|live|peak|allocated|temporaries] [--kernels KERNEL_TRACE.csv] [--gui]
@@ -297,7 +300,9 @@ Claude Code: `~/.claude/skills/heaptide` or a project's `.claude/skills/heaptide
   `mprotect` call; `mprotect(PROT_NONE)` decommits. After `madvise(MADV_DONTNEED|MADV_FREE)`
   only the pages resident at report time count. A reservation moved with `mremap` is followed.
 - After SIGKILL or the OOM killer the report has no leak scan (see above); `--snapshot-every` still
-  gives full snapshots before the end. A stack overflow writes a report in any thread: each gets a 64 KiB
+  gives full snapshots before the end, and the last one is kept in `DIR/last-snapshot` with its leak scan
+  (`heaptide report DIR/last-snapshot`; `DIR` itself still reports the process as ended without one).
+  A stack overflow writes a report in any thread: each gets a 64 KiB
   signal stack when it starts (mapped but untouched until a crash), unmapped when it exits.
 - A forked child treats the parent's blocks as reachable roots, so it reports only its own leaks
   (LeakSanitizer reports the parent's again in the child). Stack ids are a 64-bit hash plus a
@@ -325,10 +330,12 @@ Claude Code: `~/.claude/skills/heaptide` or a project's `.claude/skills/heaptide
   `DIR/perf.<pid>.map`, which `--py` writes, or from the live `/tmp/perf-<pid>.map` on the same machine; anonymous
   and memfd pages alike). Proven with a hand-made JIT page (`tests/c_jitmap.c`), not with V8 or LuaJIT themselves.
 - Servers such as an image-generation server: start from launch with `run --gpu --py --gpu-timeline all`, take
-  `heaptide snapshot DIR --label NAME` around a job, compare with `heaptide diff`, and stop with SIGTERM.
-  A shell script's `&` starts its job with SIGINT ignored, so `kill -INT` does nothing and the
-  fallback SIGKILL leaves a report with no leak scan. `--gpu` turns off torch's cache, so timings under
-  it are not the plain run's.
+  `heaptide snapshot DIR --label NAME` around a job, compare with `heaptide diff`, and end with
+  `heaptide stop DIR`: it snapshots, sends SIGTERM (the root last) and falls back to SIGKILL after `--grace`
+  seconds (30). A shell script's `&` starts its job with SIGINT ignored, so `kill -INT` does nothing; a process
+  that ignores SIGTERM too gets SIGKILL, and `stop` then exits 1 with no leak scan at the end (the snapshot
+  taken at stop is in `DIR/last-snapshot`). `--gpu` turns off torch's cache, so timings under it are not the
+  plain run's.
 - `heaptide attach` under `sudo` hands the `--out` directory to the target's owner, so the process
   can write its report and you can request snapshots.
 - `heaptide attach PID` loads heaptide into a running process through gdb (`dlopen`), then points
@@ -365,7 +372,7 @@ Claude Code: `~/.claude/skills/heaptide` or a project's `.claude/skills/heaptide
   as `(inlined: ...)`. A build without `-g` carries function names but no lines (`__init__.mojo:0:0`), so the site is the function
   alone (`gpu_alloc_pixel_buffers`); with `mojo build -g1` it also has the line (`scene.mojo:1719:25 (inlined: dev_buf dev_buf.mojo:9:44)`).
   Gonzales bathroom, the 7 largest GPU blocks: before, `libKGENCompilerRTShared <- main`; now each block names its call site, e.g.
-  the 2.75 GB pixel buffer at `scene.mojo:1719`, no size matching. `-g1` makes the executable 207 MB instead of 76 MB.
+  the 2.75 GB pixel buffer at `scene.mojo:1719`, no size matching. `-g1` makes the executable 207 MB instead of 76 MB; `heaptide split-debug BIN` moves the debug info into `BIN.debug` next to it, so `BIN` keeps its plain size and the report keeps the lines (measured on `tests/mojo_heap.mojo`, a small program: 193128 B built with `-g1`, 20968 B and a 186168 B `BIN.debug` after, 21040 B built without `-g`; not measured on the 207 MB build).
 - `--gpu-timeline` (off by default) draws VRAM per site over the run: `sites`, `streams`
   (`hipMallocAsync` split by stream) and `frag` (device memory in use beyond the live blocks:
   pooling, alignment, fragments, from `hipMemGetInfo` against its value before the first
