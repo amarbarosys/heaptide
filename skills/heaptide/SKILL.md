@@ -11,7 +11,8 @@ the stable interface. `scripts/ht.sh` wraps the loop below and prints one line p
 ## When to use, and not
 
 Use for leaks, unexplained growth, "who holds this memory", VRAM that is not given back, and a
-leak gate in CI. Not for invalid reads or writes (use Valgrind memcheck or ASan), not for CPU time
+leak gate in CI. Also an Android package's memory over time, through adb with no root (`heaptide android`,
+below). Not for invalid reads or writes (use Valgrind memcheck or ASan), not for CPU time
 (use a profiler), not for non-Linux or non-glibc systems.
 
 ## Install from a clone
@@ -34,7 +35,12 @@ script). Set `HEAPTIDE=` to point elsewhere. Full flag list: [docs/api.md](../..
 | "VRAM is not given back" | `--gpu --gpu-timeline all` | [runtimes](references/runtimes.md) § GPU |
 | "VRAM held beyond live blocks" (AMD) | the `GPU SCRATCH` block of the report; add `--kernels` with a `rocprofv3 --kernel-trace -f csv` of the same run to keep the dispatched kernels | [scratch](../../docs/scratch.md) |
 | a Python job | `--py`, add `--py-depth 4` for shared helpers | [runtimes](references/runtimes.md) § Python |
-| a running process, no restart | `attach` / `snapshot` / `detach` | [runtimes](references/runtimes.md) § attach |
+| a long run that must show its own growth | `run --snapshot-every S` writes a full report every S seconds | [triage](references/triage.md) § growth |
+| a command that starts many processes | `run --no-children` (the command alone) or `--only NAME[,NAME]` (those process names) | [api](../../docs/api.md) § run |
+| a running process, no restart | `attach PID [--out DIR]` / `snapshot DIR [--label NAME]` (`NAME` keeps that state in `DIR/NAME`) / `detach DIR` | [runtimes](references/runtimes.md) § attach |
+| noise in the report (runtime one-time allocations, known leaks) | `report DIR --supp FILE` (a line per site substring); the ROCm default list is on, `--no-default-supp` turns it off; `--top N` sets rows per section | [api](../../docs/api.md) § report |
+| the report as a window, or as folded stacks | `report DIR --gui` (window), `report DIR --folded leaked\|live\|peak\|allocated\|temporaries` (for speedscope or flamegraph.pl) | [api](../../docs/api.md) § report |
+| an Android package's memory over time (no root, no rebuild) | `heaptide android PKG [--serial S] [--secs N] [--every S] [--out DIR]`; with several devices `--serial` is required; `heaptide android-diff DIR_A DIR_B` compares two runs. It shows which share grows (Java heap, native heap, code, stack), not the call site, and was checked on Android 11 only | [android](../../docs/android.md) |
 | "gate this PR on leaks" | two runs + `heaptide diff --fail-on new` | [ci](references/ci.md) |
 | "show me where the memory goes" | `heaptide flame DIR -o OUT.html --open` (interactive flame graph) | [triage](references/triage.md) |
 
@@ -61,12 +67,12 @@ script). Set `HEAPTIDE=` to point elsewhere. Full flag list: [docs/api.md](../..
   PEAK names what it held). If the kill took the wrapper too, `heaptide report DIR` writes it.
 - heaptide does not queue GPU jobs: do not start a second one on a busy GPU.
 - Never attach to a browser in use; attached runs under-report by at most the `before attach:` bytes.
-- A torch server under `--py` (ComfyUI, 2026-11-17): the tables and `/dev/shm` count against a cgroup cap, and a run at `--mem 36` was OOM-killed
+- A torch server under `--py` (ComfyUI): the tables and `/dev/shm` count against a cgroup cap, and a run at `--mem 36` was OOM-killed
   right after prompt 1 (RssAnon 31.8 GB, 2.0M stacks, 288 MB bin); a higher cap is untested, so size it above the RssAnon peak plus the tables and read the first snapshot. On that run the biggest sites printed as
   `[python3.13+0xADDR]` although the addresses lie inside mapped `libc10.so` and `libc10_hip` (a small torch toy resolved the same library to
   `c10::alloc_cpu`), and `py_held` named only module state (under 20 MB): tensor holders were not named. Cause of the unresolved addresses: open.
 
-## In mojo-baro (standard since 2026-11-15)
+## In mojo-baro
 
 Any engine, server or tool change that can hold memory longer (KV pool, checkpoints, packs, expert tier, MCP, front)
 gets one `heaptide run --gpu -- <engine or baro-serve command>` on the smallest real request, `heaptide report` for
