@@ -491,12 +491,12 @@ expect c_attach program_exit "$rc" 0
 ./build/heaptide_report "$w/c_attach" > "$w/c_attach.txt" 2>&1 || true
 has c_attach "cpu  lose_after c_attach.c:12"
 has c_attach "held by: memory from before attach"
-grep -qE "GROWTH  (n/a \(attached|(PASS|FAIL|too short) .*\(attached: whole glibc heap, mallinfo2\))" "$w/c_attach.txt" && ok "c_attach shows the attached GROWTH line" || bad c_attach "no attached GROWTH line ($w/c_attach.txt)"
+grep -qE "GROWTH  (PASS|FAIL|too short) .*\(attached: whole glibc heap, mallinfo2\)" "$w/c_attach.txt" && ok "c_attach shows the attached GROWTH verdict" || bad c_attach "no attached GROWTH verdict ($w/c_attach.txt)"
 has c_attach "before attach:"
 pb=$(./build/heaptide_report "$w/c_attach" --json 2>/dev/null | jq '.[0].before_attach_bytes' || true)
 (( ${pb:-0} >= 520 )) && ok "c_attach before_attach_bytes=$pb >= 520 (holder + table)" || bad c_attach "before_attach_bytes '${pb:-none}', want >= 520"
 gj=$(./build/heaptide_report "$w/c_attach" --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["growth"])' || true)
-[[ $gj == attached || $gj == PASS || $gj == FAIL || $gj == "too short" ]] && ok "c_attach json_growth=$gj" || bad c_attach "json growth '$gj'"
+[[ $gj == PASS || $gj == FAIL || $gj == "too short" ]] && ok "c_attach json_growth=$gj" || bad c_attach "json growth '$gj'"
 sed -n '/^LEAKS/,/^GROWTH/p' "$w/c_attach.txt" | grepq -q "c_attach.c:19" && bad c_attach "table entries reported as leaks ($w/c_attach.txt)" || ok "c_attach no false leak from before attach"
 # an attached run whose samples hold the whole glibc heap (header flag 1024, with 16): GROWTH is judged as in a run. The
 # c_grow and c_flat run dirs stand in: flags |= MASK and the u64 "bytes before attach" appended where the reader expects it.
@@ -600,6 +600,12 @@ grep -qF "100 blocks) cpu  [demo_s+0x" "$w/nosym_s.txt" && ok "nosym_offset keep
 off=$(grep -m1 -oE "100 blocks\) cpu  \[demo_s\+0x[0-9a-f]+" "$w/nosym_s.txt" | grep -oE "0x[0-9a-f]+$" || true)
 sy=$(command -v llvm-symbolizer || echo /opt/rocm/llvm/bin/llvm-symbolizer)
 expect nosym_offset offset_symbolizes "$([[ -n $off && -x $sy ]] && "$sy" --obj=build/demo "$off" | head -1)" handle_request
+# a stripped shared library keeps .dynsym: its exported function is named from it with no symbolizer at all
+mkdir -p build/dyn; cc -O0 -g -shared -fPIC -DLIB -o build/dyn/libdynsym.so tests/c_dynsym.c && strip -s build/dyn/libdynsym.so
+cc -O0 -g -o build/c_dynsym tests/c_dynsym.c -Lbuild/dyn -ldynsym -Wl,-rpath,"$here/build/dyn"
+run c_dynsym -- build/c_dynsym
+HEAPTIDE_SYMBOLIZER=/nonexistent ./build/heaptide_report "$w/c_dynsym" --fail-on none --folded leaked > "$w/c_dynsym.folded" 2>&1 || true
+expect nosym_dynsym exported_named "$(grep -c ';dyn_lose' "$w/c_dynsym.folded" || true)" 1
 real=$(command -v llvm-symbolizer || echo /opt/rocm/llvm/bin/llvm-symbolizer)
 mkdir -p "$w/bin"; printf '#!/bin/sh\necho used > "%s/bin/used"\nexec %s "$@"\n' "$PWD/$w" "$real" > "$w/bin/llvm-symbolizer"
 chmod +x "$w/bin/llvm-symbolizer"; PATH="$PWD/$w/bin:$PATH" ./build/heaptide_report "$w/demo" --top 1 > /dev/null 2>&1 || true
