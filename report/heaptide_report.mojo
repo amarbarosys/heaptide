@@ -230,6 +230,111 @@ def elf_type(path: String) -> Int:  # 0 not ELF (a font, a data file); 2 ET_EXEC
         return 0
 
 
+comptime SYM_LIMIT = 256 << 20  # a symbol or string table over this is skipped, never read
+
+
+@fieldwise_init
+struct Syms(Copyable, Movable):  # the function symbols of one module, sorted by value (ties: the earlier table entry last)
+    var lo: List[UInt64]
+    var hi: List[UInt64]
+    var noff: List[UInt32]  # name offset in strs
+    var strs: List[UInt8]
+
+    def lookup(self, addr: UInt64) -> String:
+        # a symbol names addr only when value <= addr < value + size: no guess up to the next symbol, a wrong name is worse than none
+        var a = 0
+        var b = len(self.lo)  # first index whose value is above addr
+        while a < b:
+            var m = (a + b) // 2
+            if self.lo[m] <= addr:
+                a = m + 1
+            else:
+                b = m
+        var k = a - 1
+        var tries = 0  # nested symbols: look back a few entries for one that holds addr
+        while k >= 0 and tries < 16:
+            if addr < self.hi[k]:
+                var s = Int(self.noff[k])
+                var e = s
+                while e < len(self.strs) and self.strs[e] != 0:
+                    e += 1
+                return String(from_utf8_lossy=Span(self.strs)[s:e])
+            k -= 1
+            tries += 1
+        return String()
+
+
+def elf_symbols(path: String) -> Syms:
+    # ELF64 little-endian: .symtab, else .dynsym, with its string table, by seek and bounded reads (never the whole module).
+    # Keeps STT_FUNC entries that are defined (st_shndx != 0) and sized, sorted by value. Anything else: no symbols.
+    var out = Syms(List[UInt64](), List[UInt64](), List[UInt32](), List[UInt8]())
+    try:
+        with open(path, "r") as f:
+            var h = f.read_bytes(64)
+            if len(h) < 64 or h[0] != 0x7F or h[1] != 0x45 or h[2] != 0x4C or h[3] != 0x46 or h[4] != 2 or h[5] != 1:
+                return out^
+            var shoff = u64(h, 0x28)
+            var shent = Int(h[0x3A]) | (Int(h[0x3B]) << 8)
+            var shnum = Int(h[0x3C]) | (Int(h[0x3D]) << 8)
+            if shoff == 0 or shent < 64 or shnum == 0 or shent * shnum > 1 << 24:
+                return out^
+            _ = f.seek(Int(shoff))
+            var sh = f.read_bytes(shent * shnum)
+            if len(sh) < shent * shnum:
+                return out^
+            var sym = -1
+            var dyn = -1
+            for i in range(shnum):
+                var t = u32(sh, i * shent + 4)
+                if t == 2 and sym < 0:
+                    sym = i
+                elif t == 11 and dyn < 0:
+                    dyn = i
+            var pick = sym if sym >= 0 else dyn
+            if pick < 0:
+                return out^
+            var o = pick * shent
+            var link = Int(u32(sh, o + 40))
+            var s_size = u64(sh, o + 32)
+            if link <= 0 or link >= shnum or s_size == 0 or s_size > SYM_LIMIT or u64(sh, o + 56) != 24:
+                return out^
+            var t_size = u64(sh, link * shent + 32)
+            if t_size == 0 or t_size > SYM_LIMIT:
+                return out^
+            _ = f.seek(Int(u64(sh, link * shent + 24)))
+            var strs = f.read_bytes(Int(t_size))
+            _ = f.seek(Int(u64(sh, o + 24)))
+            var tab = f.read_bytes(Int(s_size))
+            if len(strs) < Int(t_size) or len(tab) < Int(s_size):
+                return out^
+            var lo = List[UInt64]()
+            var hi = List[UInt64]()
+            var noff = List[UInt32]()
+            for i in range(Int(s_size) // 24):
+                var e = i * 24
+                var size = u64(tab, e + 16)
+                if (tab[e + 4] & 15) == 2 and (Int(tab[e + 6]) | Int(tab[e + 7])) != 0 and size > 0 and u32(tab, e) < UInt64(len(strs)):
+                    lo.append(u64(tab, e + 8))
+                    hi.append(u64(tab, e + 8) + size)
+                    noff.append(UInt32(u32(tab, e)))
+            var order = List[Int](capacity=len(lo))
+            for i in range(len(lo)):
+                order.append(i)
+
+            def before(a: Int, b: Int) {imm lo} -> Bool:
+                return lo[a] < lo[b] or (lo[a] == lo[b] and a > b)
+
+            sort(order, before)
+            for i in order:
+                out.lo.append(lo[i])
+                out.hi.append(hi[i])
+                out.noff.append(noff[i])
+            out.strs = strs^
+    except:
+        return Syms(List[UInt64](), List[UInt64](), List[UInt32](), List[UInt8]())
+    return out^
+
+
 def user_file(path: String) -> Bool:
     return path.startswith("/") and not path.startswith("/usr/") and not path.startswith("/opt/") and not ("/.venv/" in path)
 
@@ -241,6 +346,7 @@ struct Frame(Copyable, Movable):
     var user: Bool  # the user's own code: own source file, own executable, a Python function
     var shown: Bool  # False: libheaptide's own frame, or an address in no mapping
     var inl: String  # functions inlined into this one at the address, innermost first, "func file:line <- ..."
+    var jit: Bool  # named by a JIT: its perf map entry, or [jit runtime]
 
     def text(self) -> String:
         if self.loc.startswith("??") or self.loc.endswith(":0:0"):  # ":0:0": a Mojo binary built without -g names functions, no lines
@@ -264,11 +370,14 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
             for l in text.split("\n"):
                 var f3 = l.split(" ", 2)
                 if len(f3) == 3:
-                    var nm = String(f3[2][byte=4:]) if f3[2].startswith("py::") else String(f3[2])
-                    var colon = nm.find(":")
                     p_lo.append(hexval(f3[0]))
                     p_hi.append(p_lo[len(p_lo) - 1] + hexval(f3[1]))
-                    p_name.append(String("py::", nm[byte=:colon], " ", nm[byte=nm.rfind("/") + 1 :]) if colon > 0 else String("py::", nm))
+                    if f3[2].startswith("py::"):  # CPython: py::name:file; any other JIT prints its own entry text
+                        var nm = String(f3[2][byte=4:])
+                        var colon = nm.find(":")
+                        p_name.append(String("py::", nm[byte=:colon], " ", nm[byte=nm.rfind("/") + 1 :]) if colon > 0 else String("py::", nm))
+                    else:
+                        p_name.append(String(f3[2]))
     except:
         pass
     var exe = String(maps[0].path[byte=maps[0].path.rfind("/") + 1 :]) if len(maps) > 0 else String()
@@ -283,6 +392,7 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
     var mods = List[String]()  # per request
     var pys = List[String]()  # a Python function or JIT runtime that names the frame, else ""
     var offs = List[UInt64]()  # module-relative address: names a frame no symbol table covers
+    var mp = List[Int]()  # per request: its mapping, or -1 (no module to read symbols from)
     for ip in ips:
         var q = len(mods)
         var in_file = False  # not for/else: Mojo 1.2.0 at -O3 skips that else (py:: frames lost)
@@ -294,12 +404,19 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
                     req += '"' + maps[0].path + '" 0x0\n'  # a quiet ?? answer
                     mods.append(String())
                     offs.append(0)
-                    pys.append(String("[jit ", tag[byte=tag.rfind(":") + 1 :], "]"))
+                    mp.append(-1)
+                    var jn = String()  # the perf map first: a JIT that writes one names its own functions
+                    for pi in range(len(p_lo)):
+                        if ip >= p_lo[pi] and ip < p_hi[pi]:
+                            jn = p_name[pi].copy()
+                            break
+                    pys.append(jn^ if jn.byte_length() > 0 else String("[jit ", tag[byte=tag.rfind(":") + 1 :], "]"))
                 elif not m.path.endswith("libheaptide.so"):  # outside an ELF file (a bad unwind into a font): unnamed
                     req += ('"' + m.path + '" 0x' + hex(ip - (0 if fixed[mi] else m.start) - 1)[byte=2:] + "\n") if elf[mi] else ('"' + maps[0].path + '" 0x0\n')
                     mods.append(String(m.path[byte=m.path.rfind("/") + 1 :]))
                     pys.append(String())
                     offs.append(ip - (0 if fixed[mi] else m.start))
+                    mp.append(mi)
                 in_file = True
                 break
         if not in_file:  # in no file: a perf-map stub is a Python function
@@ -308,6 +425,7 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
                     req += '"' + maps[0].path + '" 0x0\n'
                     mods.append(String())
                     offs.append(0)
+                    mp.append(-1)
                     pys.append(p_name[pi])
                     break
         at.append(q if len(mods) > q else -1)
@@ -320,11 +438,13 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
                 offs.append(roots[ri] - (0 if fixed[mi] else m.start))
                 req += 'DATA "' + m.path + '" 0x' + hex(offs[len(offs) - 1])[byte=2:] + "\n"
                 mods.append(String(m.path[byte=m.path.rfind("/") + 1 :]))
+                mp.append(mi)
                 pys.append(String())
                 found = True
                 break
         if not found:
             mods.append(String())  # keeps root_names aligned with roots: no request, no answer
+            mp.append(-1)
             pys.append(String("?"))
             offs.append(0)
     var inp = dir + "/.sym." + pid + ".in"
@@ -336,7 +456,7 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
     var rc = external_call["system", Int32](cmd.unsafe_ptr())
     var text = String()
     if rc == 3 << 8:  # no symbolizer: sites name modules only
-        print("note: no llvm-symbolizer (install LLVM or set HEAPTIDE_SYMBOLIZER); sites show modules only", file=stderr)
+        print("note: no llvm-symbolizer or addr2line: functions named from the ELF symbol tables, no lines", file=stderr)
         for _ in range(len(mods)):
             text += "??\n??:0\n\n"
     elif rc != 0:
@@ -346,6 +466,8 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
             text = f.read()
     var lines = text.split("\n")
     var answers = List[Frame]()
+    var syms = List[Syms]()  # symbol tables read on first need, one per module
+    var sym_ix = Dict[Int, Int]()
     var li = 0
     for qi in range(len(mods)):
         if qi >= nq and pys[qi] == "?":  # a root in no mapping
@@ -379,8 +501,14 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
         loc = pl[pick].copy()
         if pys[qi].byte_length() > 0:
             func = pys[qi]
-        elif func == "??":
-            func = "[" + mods[qi] + "+0x" + hex(offs[qi])[byte=2:] + "]"
+        elif func == "??":  # the symbolizer has no answer (or none ran): the module's own symbol table, else module+offset
+            var nm = String()
+            if qi < nq and mp[qi] >= 0 and elf[mp[qi]] and offs[qi] > 0:
+                if mp[qi] not in sym_ix:
+                    sym_ix[mp[qi]] = len(syms)
+                    syms.append(elf_symbols(maps[mp[qi]].path))
+                nm = syms[sym_ix[mp[qi]]].lookup(offs[qi] - 1)  # the address the request used
+            func = nm^ if nm.byte_length() > 0 else "[" + mods[qi] + "+0x" + hex(offs[qi])[byte=2:] + "]"
         elif func.find("::") >= 0 and func.find("(") > 0:  # Mojo/C++: the signature is noise, keep the qualified name
             var name = String(func[byte=: func.find("(")])
             func = name^
@@ -391,10 +519,10 @@ def resolve_frames(ips: List[UInt64], roots: List[UInt64], maps: List[Mapping], 
             continue
         # user frame: own source file, or (no debug info) a frame in the program's own executable
         var user = (user_file(String(loc[byte=: loc.find(":")])) if loc.find(":") > 0 else False) or (loc.startswith("??") and mods[qi] == exe and not exe.startswith("python")) or (loc.endswith(":0:0") and mods[qi] == exe and not exe.startswith("python") and not (func.startswith("std::") or func.startswith("max::"))) or (pys[qi].byte_length() > 0 and not func.startswith("[jit "))  # a static python: its frames are the interpreter
-        answers.append(Frame(func^, loc^, user, True, inl^))
+        answers.append(Frame(func^, loc^, user, True, inl^, pys[qi].byte_length() > 0 and not pys[qi].startswith("py::")))
     var frames = List[Frame]()
     for a in at:
-        frames.append(answers[a].copy() if a >= 0 else Frame(String(), String("??"), False, False, String()))
+        frames.append(answers[a].copy() if a >= 0 else Frame(String(), String("??"), False, False, String(), False))
     return frames^
 
 
@@ -684,7 +812,7 @@ def flame(stacks: List[Stack], maps: List[Mapping], b: List[UInt8], smp_at: Int,
             f_name.append(names[f.func])
             f_file.append(files[file])
             f_line.append(line)
-            f_cat.append(1 if f.func.startswith("py::") else (3 if f.func.startswith("[jit ") else (0 if f.user else 2)))
+            f_cat.append(1 if f.func.startswith("py::") else (3 if f.jit or f.func.startswith("[jit ") else (0 if f.user else 2)))
         fid.append(keys[k])
     var parent: List[Int] = [-1]
     var frame: List[Int] = [-100]  # -100 the process, -1 - kind a kind node, else a frame
@@ -998,6 +1126,7 @@ def main() raises:
         var has_held = (u64(b, 48) & 4) == 4  # since v0.1.4: per site, its first holder
         var has_maps = (u64(b, 48) & 2) == 2  # since v0.1.3 the maps text ends the .bin; older: a .maps file
         var attached = (u64(b, 48) & 16) == 16  # since v0.1.5: live bytes start at 0 at attach, so no growth verdict
+        var mall = attached and (u64(b, 48) & 1024) == 1024  # flag 1024 (with 16): the samples hold the whole glibc heap (mallinfo2), so GROWTH is judged as in a run
         var ended = (u64(b, 48) & 256) == 256  # since v0.1.8: killed (SIGKILL, OOM killer) or _exit: written afterwards, no leak scan
         var nmaps = Int(u64(b, 56)) if has_maps and u64(b, 56) < 1 << 31 else 0
         var ips_at = 64
@@ -1049,6 +1178,9 @@ def main() raises:
         if (u64(b, 48) & 640) == 640 and len(b) >= dr_at + 16:
             pre_b = u64(b, dr_at + 8)
         var exe = maps[0].path if len(maps) > 0 else String("?")
+        var last_snap = String()  # a killed process whose shim kept a last snapshot: DIR/last-snapshot, scanned for leaks
+        if ended and exists(dir + "/last-snapshot/heaptide." + pid + ".bin"):
+            last_snap = dir + "/last-snapshot"
         if flame_data or folded >= 0:
             flames.append(flame(stacks, maps, b, smp_at, nsamp, dir, pid, attached, folded))
             continue
@@ -1170,10 +1302,10 @@ def main() raises:
         # GROWTH: slope of live bytes after the first 20% of samples; when that fails, the window
         # start moves later (up to 3/4 of the run) to skip a long setup or a model load, and the earliest window whose
         # slope, projected over the full span, passes wins
-        var verdict = String("attached" if attached else "too short")
+        var verdict = String("attached" if attached and not mall else "too short")
         var g = SIMD[DType.float64, 4](0)
         var settled = 0
-        if nsamp >= 5 and not attached:
+        if nsamp >= 5 and (mall or not attached):
             settled = nsamp // 5
             var span = Float64(u64(b, smp_at + (nsamp - 1) * 24) - u64(b, smp_at + settled * 24)) / 1e9
             g = fit(b, smp_at, settled, nsamp, span, limit)
@@ -1200,7 +1332,7 @@ def main() raises:
             if json.byte_length() > 1:
                 json += ","
             json += String('{"pid":', pid, ',"exe":', jstr(exe), ',"cmdline":', jstr(cmdline), ',"root":', "true" if is_root else "false", ',"direct":', leak_d, ',"indirect":', leak_i, ',"suppressed_bytes":', sup_b, ',"suppressed_blocks":', sup_n, ',"ended_without_report":', "true" if ended else "false", ',"before_attach_bytes":', pre_b, ',"dropped_allocations":', dropped, ',"growth":"', verdict,
-                           '","growth_bytes_per_s":', Int(slope), ',"growth_window_bytes":', Int(max(grow, 0.0)),
+                           '"', String(',"growth_basis":"mallinfo2"') if mall else String(), ',"growth_bytes_per_s":', Int(slope), ',"growth_window_bytes":', Int(max(grow, 0.0)),
                            ',"window_from_s":', steady if steady.byte_length() > 0 else String("0"), ',"leaks":[')
             var first = True
             for w in shown:
@@ -1237,6 +1369,8 @@ def main() raises:
                 for i in range(min(len(sc), 10)):
                     json += String("," if i > 0 else "", '{"kernel":', jstr(sc[i][0]), ',"private":', sc[i][1], ',"bytes":', sc[i][2], "}")
                 json += "]}"
+            if last_snap.byte_length() > 0:
+                json += String(',"last_snapshot":', jstr(last_snap))
             json += "}"
             continue
 
@@ -1253,6 +1387,8 @@ def main() raises:
             print("WARN stack table full:", dropped, "allocations on stacks with no row are in no section below")
         if ended:
             print("ENDED WITHOUT A REPORT (SIGKILL, the OOM killer or _exit): written afterwards from its tables; no leak scan, PEAK and HOTSPOTS hold what it had")
+            if last_snap.byte_length() > 0:
+                print("  its last snapshot, with a leak scan, is kept: heaptide report", last_snap)
         print("LEAKS  direct", human(leak_d), " indirect", human(leak_i))
         if attached:
             if pre_b > 0:
@@ -1263,12 +1399,12 @@ def main() raises:
             print("  suppressed", human(sup_b), "in", sup_n, "blocks by the default runtime list")
         for l in leak_lines:
             print(l)
-        if attached:
+        if attached and not mall:
             print("GROWTH  n/a (attached: live bytes count from 0 at attach, a ramp is not growth; use heaptide diff)")
         else:
             print("GROWTH ", verdict, " slope", human(UInt64(max(slope, 0.0))), "/s  over window", human(UInt64(max(grow, 0.0))),
                   String(" (", Int(100.0 * max(grow, 0.0) / g[2]) if g[2] > 0 else 0, "% of mean)"),
-                  ("  window from " + steady + " s") if steady.byte_length() > 0 else String())
+                  ("  window from " + steady + " s") if steady.byte_length() > 0 else String(), " (attached: whole glibc heap, mallinfo2)" if mall else String())
         if len(tl_ids) > 0 and nsamp > 0:
             var ramp: List[String] = [" ", ".", ":", "-", "=", "+", "*", "#", "%", "@"]
             var order = List[Int]()  # the 5 rows that held the most
