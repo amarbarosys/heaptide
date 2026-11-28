@@ -9,6 +9,8 @@
 # | c_hostscan direct | a fake `libamdhip64` (`hostmock.c`) and `c_hostscan`: a reached pinned host buffer is read (the block behind its first word is no leak), an unreached host buffer and a lost device block are direct leaks: 4096 + 32768 B |
 # | c_hostscan indirect | the block only a lost host buffer points at is an indirect leak: 500 B |
 # | hip_host | `hip_host.hip` on the real runtime, the same plant: the report's LEAKS name the lost pinned buffer (4096 B direct, line 13), the lost device block (32768 B, line 17) and the 500 B behind the buffer as indirect (line 14), and not the 1000 B behind the held buffer nor the held device block |
+# | c_argsleep direct | a thread asleep in a raw `read` holds the only pointer to 1 MiB in rsi: the snapshot scans the six argument registers from `/proc/self/task/TID/syscall`, so the block is no leak: 0 B |
+# | c_argsleep slept | the snapshot did not end that sleep early (exit 0) |
 if ! declare -F expect >/dev/null; then set -euo pipefail; cd "$(dirname "$0")/.."; here=$PWD; cpu=0; [[ ${1:-} == --cpu ]] && cpu=1; w=.work/tests-shim; rm -rf "$w"; mkdir -p "$w"; ./build.sh >/dev/null; eval "$(sed -n '/^grepq() /p; /^fails=() n=0$/,/^$/p' tests/run.sh)"; alone=1; fi
 
 # stack_same: the O(d) repeat cut and the per-thread memo give the sites the nested loop gave
@@ -55,6 +57,15 @@ else
   grep -qE 'hip_host\.hip:(10|11|15):' <<<"$lk" && hh="a held block is listed as a leak"
   expect hip_host leaks "$hh" ok
 fi
+
+# c_argsleep: a sleeping thread's six argument registers are roots (no ptrace, no signal)
+cc -O2 -g -pthread -o build/c_argsleep tests/c_argsleep.c
+rm -rf "$w/c_argsleep"; ./heaptide run --out "$w/c_argsleep" -- build/c_argsleep > "$w/c_argsleep.out" 2> "$w/c_argsleep.err" & p=$!
+waitfor 20 grep -qs held "$w/c_argsleep.out" || true; ./heaptide snapshot "$w/c_argsleep" >/dev/null 2>&1
+waitfor 20 grep -qs "heaptide: snapshot pid" "$w/c_argsleep.err" || true
+rc=0; wait $p || rc=$?
+expect c_argsleep direct "$(sum c_argsleep direct)" 0
+expect c_argsleep slept "$rc" 0
 
 if [[ -n ${alone:-} ]]; then
   scope=""; (( cpu )) && scope=" (cpu only: GPU checks not run)"

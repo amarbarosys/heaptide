@@ -1079,7 +1079,7 @@ static int park_sig(void) {
 }
 // 1 when every other thread is parked or, for a snapshot, asleep in a system call: a signal would
 // end that sleep early (nanosleep, poll, epoll_wait return EINTR), so such a thread is read from
-// /proc instead (stack pointer only: its saved registers are not scanned)
+// /proc instead (its stack pointer and the six argument registers; a callee-saved register is not seen)
 static int sent, asleep;  // the last stop_threads: signalled, and asleep in a system call (read from /proc)
 static int stop_threads(int snap) {
   int sig = park_sig();
@@ -1104,7 +1104,10 @@ static int stop_threads(int snap) {
     if (!thr[i].sp) {  // "nr a1..a6 sp pc" while blocked in a syscall; read now, a snapshot child cannot
       snprintf(path, sizeof path, "/proc/self/task/%d/syscall", thr[i].tid);
       char *f = slurp(path, buf, sizeof buf) > 0 ? buf : 0;
-      for (int k = 0; f && k < 7; k++) f = strchr(f + 1, ' ');
+      for (int k = 0; f && k < 7; k++) {
+        f = strchr(f + 1, ' ');
+        if (f && k < 6) thr[i].regs[k] = strtoull(f + 1, 0, 16);  // the six arguments: scan_threads reads the whole array
+      }
       thr[i].sp = f ? strtoull(f + 1, 0, 16) : 0;
     }
   return parked + asleep == nthr;
