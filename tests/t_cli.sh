@@ -23,7 +23,7 @@ cli_clean() { local d=${1:-}; pkill -KILL -f -- "$cli_pat" 2>/dev/null || true; 
 # cli_srv NAME [ARGS]: c_srv under `run` behind a shell's "&" job; sets rp (the wrapper) and sp (the server)
 cli_srv() { local t=$1; shift; rm -rf "$w/$t"; sp=
             ./heaptide run --out "$w/$t" -- sh -c "$PWD/build/c_srv $* & wait" > "$w/$t.out" 2> "$w/$t.err" & rp=$!
-            waitfor 20 grep -q ready "$w/$t.out" || true
+            waitfor 20 grep -qs ready "$w/$t.out" || true
             sp=$(pgrep -nf -- "^$PWD/build/c_srv( |$)" || true); }
 cli_gone() { ! kill -0 "$1" 2>/dev/null; }
 # cli_reap: the wrapper ended (a zombie counts); a hang is left to cli_clean, never waited on
