@@ -294,7 +294,7 @@ Claude Code: `~/.claude/skills/heaptide` or a project's `.claude/skills/heaptide
   roots. Before v0.1.5 a QML program holding 2,000 strings showed 968,572 B of false leaks in a
   snapshot; now 192 B. A stack frame in JIT code (in a memfd) reads `[jit QtQml]`, named by its
   runtime.
-- Servers such as ComfyUI: start from launch with `run --gpu --py --gpu-timeline all`, take
+- Servers such as an image-generation server: start from launch with `run --gpu --py --gpu-timeline all`, take
   `heaptide snapshot DIR --label NAME` around a job, compare with `heaptide diff`, and stop with SIGTERM.
   A shell script's `&` starts its job with SIGINT ignored, so `kill -INT` does nothing and the
   fallback SIGKILL leaves a report with no leak scan. `--gpu` turns off torch's cache, so timings under
