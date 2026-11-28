@@ -1126,6 +1126,7 @@ def main() raises:
         var has_held = (u64(b, 48) & 4) == 4  # since v0.1.4: per site, its first holder
         var has_maps = (u64(b, 48) & 2) == 2  # since v0.1.3 the maps text ends the .bin; older: a .maps file
         var attached = (u64(b, 48) & 16) == 16  # since v0.1.5: live bytes start at 0 at attach, so no growth verdict
+        var mall = attached and (u64(b, 48) & 1024) == 1024  # flag 1024 (with 16): the samples hold the whole glibc heap (mallinfo2), so GROWTH is judged as in a run
         var ended = (u64(b, 48) & 256) == 256  # since v0.1.8: killed (SIGKILL, OOM killer) or _exit: written afterwards, no leak scan
         var nmaps = Int(u64(b, 56)) if has_maps and u64(b, 56) < 1 << 31 else 0
         var ips_at = 64
@@ -1298,10 +1299,10 @@ def main() raises:
         # GROWTH: slope of live bytes after the first 20% of samples; when that fails, the window
         # start moves later (up to 3/4 of the run) to skip a long setup or a model load, and the earliest window whose
         # slope, projected over the full span, passes wins
-        var verdict = String("attached" if attached else "too short")
+        var verdict = String("attached" if attached and not mall else "too short")
         var g = SIMD[DType.float64, 4](0)
         var settled = 0
-        if nsamp >= 5 and not attached:
+        if nsamp >= 5 and (mall or not attached):
             settled = nsamp // 5
             var span = Float64(u64(b, smp_at + (nsamp - 1) * 24) - u64(b, smp_at + settled * 24)) / 1e9
             g = fit(b, smp_at, settled, nsamp, span, limit)
@@ -1328,7 +1329,7 @@ def main() raises:
             if json.byte_length() > 1:
                 json += ","
             json += String('{"pid":', pid, ',"exe":', jstr(exe), ',"cmdline":', jstr(cmdline), ',"root":', "true" if is_root else "false", ',"direct":', leak_d, ',"indirect":', leak_i, ',"suppressed_bytes":', sup_b, ',"suppressed_blocks":', sup_n, ',"ended_without_report":', "true" if ended else "false", ',"before_attach_bytes":', pre_b, ',"dropped_allocations":', dropped, ',"growth":"', verdict,
-                           '","growth_bytes_per_s":', Int(slope), ',"growth_window_bytes":', Int(max(grow, 0.0)),
+                           '"', String(',"growth_basis":"mallinfo2"') if mall else String(), ',"growth_bytes_per_s":', Int(slope), ',"growth_window_bytes":', Int(max(grow, 0.0)),
                            ',"window_from_s":', steady if steady.byte_length() > 0 else String("0"), ',"leaks":[')
             var first = True
             for w in shown:
@@ -1391,12 +1392,12 @@ def main() raises:
             print("  suppressed", human(sup_b), "in", sup_n, "blocks by the default runtime list")
         for l in leak_lines:
             print(l)
-        if attached:
+        if attached and not mall:
             print("GROWTH  n/a (attached: live bytes count from 0 at attach, a ramp is not growth; use heaptide diff)")
         else:
             print("GROWTH ", verdict, " slope", human(UInt64(max(slope, 0.0))), "/s  over window", human(UInt64(max(grow, 0.0))),
                   String(" (", Int(100.0 * max(grow, 0.0) / g[2]) if g[2] > 0 else 0, "% of mean)"),
-                  ("  window from " + steady + " s") if steady.byte_length() > 0 else String())
+                  ("  window from " + steady + " s") if steady.byte_length() > 0 else String(), " (attached: whole glibc heap, mallinfo2)" if mall else String())
         if len(tl_ids) > 0 and nsamp > 0:
             var ramp: List[String] = [" ", ".", ":", "-", "=", "+", "*", "#", "%", "@"]
             var order = List[Int]()  # the 5 rows that held the most

@@ -483,12 +483,26 @@ expect c_attach program_exit "$rc" 0
 ./build/heaptide_report "$w/c_attach" > "$w/c_attach.txt" 2>&1 || true
 has c_attach "cpu  lose_after c_attach.c:12"
 has c_attach "held by: memory from before attach"
-has c_attach "GROWTH  n/a (attached"
+grep -qE "GROWTH  (n/a \(attached|(PASS|FAIL|too short) .*\(attached: whole glibc heap, mallinfo2\))" "$w/c_attach.txt" && ok "c_attach shows the attached GROWTH line" || bad c_attach "no attached GROWTH line ($w/c_attach.txt)"
 has c_attach "before attach:"
 pb=$(./build/heaptide_report "$w/c_attach" --json 2>/dev/null | jq '.[0].before_attach_bytes' || true)
 (( ${pb:-0} >= 520 )) && ok "c_attach before_attach_bytes=$pb >= 520 (holder + table)" || bad c_attach "before_attach_bytes '${pb:-none}', want >= 520"
-expect c_attach json_growth "$(./build/heaptide_report "$w/c_attach" --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["growth"])' || true)" attached
+gj=$(./build/heaptide_report "$w/c_attach" --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["growth"])' || true)
+[[ $gj == attached || $gj == PASS || $gj == FAIL || $gj == "too short" ]] && ok "c_attach json_growth=$gj" || bad c_attach "json growth '$gj'"
 sed -n '/^LEAKS/,/^GROWTH/p' "$w/c_attach.txt" | grepq -q "c_attach.c:19" && bad c_attach "table entries reported as leaks ($w/c_attach.txt)" || ok "c_attach no false leak from before attach"
+# an attached run whose samples hold the whole glibc heap (header flag 1024, with 16): GROWTH is judged as in a run. The
+# c_grow and c_flat run dirs stand in: flags |= MASK and the u64 "bytes before attach" appended where the reader expects it.
+orflags() { local f=$1 v b= i; v=$(( $(od -An -tu8 -j48 -N8 "$f" | tr -d ' ') | $2 )); for ((i = 0; i < 8; i++)); do b+=$(printf '\\x%02x' $(( (v >> 8 * i) & 255 ))); done
+            printf "$b" | dd of="$f" bs=1 seek=48 conv=notrunc status=none; }
+attach_copy() { local f; rm -rf "$2"; cp -r "$1" "$2"; for f in "$2"/heaptide.*.bin; do orflags "$f" "$3"; printf '\0\0\0\0\0\0\0\0' >> "$f"; done; }
+attach_copy "$w/c_grow" "$w/c_grow_att" $((16 | 512 | 1024)); attach_copy "$w/c_flat" "$w/c_flat_att" $((16 | 512 | 1024)); attach_copy "$w/c_grow" "$w/c_grow_na" $((16 | 512))
+rc=0; ./build/heaptide_report "$w/c_grow_att" --fail-on growth > "$w/c_grow_att.txt" 2>&1 || rc=$?
+gb=$(./build/heaptide_report "$w/c_grow_att" --json --fail-on none 2>/dev/null || true)
+grep -qE "^GROWTH  FAIL .* \(attached: whole glibc heap, mallinfo2\)$" "$w/c_grow_att.txt" && (( rc == 1 )) && [[ $gb == *'"growth":"FAIL"'* && $gb == *'"growth_basis":"mallinfo2"'* ]] && ok "attached_growth_fail GROWTH FAIL, exit 1, JSON growth_basis mallinfo2" || bad attached_growth_fail "rc=$rc ($w/c_grow_att.txt, JSON '${gb:0:200}')"
+rc=0; ./build/heaptide_report "$w/c_flat_att" --fail-on growth > "$w/c_flat_att.txt" 2>&1 || rc=$?
+grep -qE "^GROWTH  PASS .* \(attached: whole glibc heap, mallinfo2\)$" "$w/c_flat_att.txt" && (( rc == 0 )) && ok "attached_growth_pass GROWTH PASS, exit 0" || bad attached_growth_pass "rc=$rc ($w/c_flat_att.txt)"
+rc=0; ./build/heaptide_report "$w/c_grow_na" --fail-on growth > "$w/c_grow_na.txt" 2>&1 || rc=$?
+grep -q "^GROWTH  n/a (attached" "$w/c_grow_na.txt" && (( rc == 0 )) && ok "attached_growth_na without flag 1024" || bad attached_growth_na "rc=$rc ($w/c_grow_na.txt)"
 sleep 30 & sp=$!; rc=0; ./heaptide attach $sp --out "$w/c_attach_denied" 2>/dev/null || rc=$?; kill $sp 2>/dev/null || true
 expect c_attach denied_exit "$rc" 2
 # a full-RELRO target keeps its GOT read-only after attach (heaptide writes its slots, then restores)
