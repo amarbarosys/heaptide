@@ -122,6 +122,14 @@ case "${1:-}" in
         sleep "$s"
         "$here/heaptide" snapshot "$d" --label soak-b || { echo "FAIL heaptide: soak: the second snapshot failed" >&2; exit 1; }
         exec "$here/heaptide" diff "$d/soak-a" "$d/soak-b" --fail-on "$f" ;;
+  split-debug) [[ -f ${2:-} && $# == 2 ]] || { echo "FAIL heaptide: split-debug BIN" >&2; exit 2; }
+        b=$2; oc=$(command -v objcopy || command -v llvm-objcopy || true)
+        [[ -n $oc ]] || { echo "FAIL heaptide: split-debug needs objcopy or llvm-objcopy" >&2; exit 2; }
+        s0=$(stat -c %s "$b")
+        # the lines stay findable: the report's symbolizer follows .gnu_debuglink to BIN.debug next to BIN
+        { "$oc" --only-keep-debug "$b" "$b.debug" && "$oc" --strip-debug "$b" && "$oc" --add-gnu-debuglink="$b.debug" "$b"; } ||
+          { echo "FAIL heaptide: split-debug: $oc failed on $b" >&2; exit 1; }
+        echo "heaptide: split-debug: $b $s0 B before; after $(stat -c %s "$b") B, and $b.debug $(stat -c %s "$b.debug") B (keep it next to $b)" >&2; exit 0 ;;
   android|android-diff) exec "$here/scripts/heaptide-android" "$@" ;;  # an Android package's memory over time, no root
   run) shift ;;
   *) echo "usage: heaptide run [--gpu] [--py] [--py-depth N] [--every MS] [--snapshot-every S] [--gpu-timeline PARTS] [--no-children | --only NAME[,NAME]] [--out DIR] -- CMD... | heaptide report DIR [--json] [--top N] | heaptide snapshot DIR [--label NAME] | heaptide diff BASE NEW [--fail-on new|grown|none] | heaptide attach PID [--out DIR] | heaptide detach DIR | heaptide flame DIR [-o OUT.html] [--open]" >&2; exit 2 ;;

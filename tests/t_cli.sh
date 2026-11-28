@@ -115,6 +115,17 @@ d=$w/cli_snapat
 expect flag_snapat export "$(./heaptide run --snapshot-at 50,90 --out "$d" -- sh -c 'echo $HEAPTIDE_SNAPSHOT_AT' 2>/dev/null || true)" 50,90
 for v in 120 x 50,; do rc=0; ./heaptide run --snapshot-at "$v" --out "$d" -- true > /dev/null 2>&1 || rc=$?; expect flag_snapat "reject_$v" "$rc" 2; done
 
+# split_debug: the lines move to BIN.debug; the executable shrinks and the report still names the line
+sd=$w/cli_sd; mkdir -p "$sd"; cc -O0 -g -o "$sd/c_leak" tests/c_leak.c; before=$(stat -c %s "$sd/c_leak"); rc=0
+./heaptide split-debug "$sd/c_leak" > "$w/cli_sd.out" 2>&1 || rc=$?
+expect split_debug exit "$rc" 0
+expect split_debug debug_info "$(readelf -S "$sd/c_leak" 2>/dev/null | grep -c '\.debug_info' || true)" 0
+expect split_debug smaller "$(( $(stat -c %s "$sd/c_leak") < before ))" 1
+expect split_debug debuglink "$(readelf -S "$sd/c_leak" 2>/dev/null | grep -c '\.gnu_debuglink' || true)" 1
+./heaptide run --out "$sd/out" -- "$sd/c_leak" > /dev/null 2>&1 || true
+./heaptide report "$sd/out" > "$sd/report.txt" 2>&1 || true
+expect split_debug line "$(( $(grep -c 'lose c_leak.c:3' "$sd/report.txt" || true) > 0 ))" 1
+
 cli_clean
 if [[ -n ${alone:-} ]]; then
   if (( ${#fails[@]} )); then echo "FAIL ${#fails[@]}/$n ${fails[*]}"; exit 1; fi
