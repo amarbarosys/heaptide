@@ -84,6 +84,20 @@ mkdir -p "$w/cli_none"; rc=0
 expect stop_none exit "$rc" 2
 expect stop_none message "$(grep -c "no live process" "$w/cli_none.stop" || true)" 1
 
+# soak: two labelled snapshots N seconds apart, then a diff
+cli_srv cli_sg grow; d=$w/cli_sg; rc=0
+./heaptide soak "$d" --secs 1 > "$w/cli_sg.txt" 2>&1 || rc=$?
+expect soak_grow exit "$rc" 1
+expect soak_grow grown_line "$(grep -cE 'GROWN.*lose_grow|lose_grow.*GROWN' "$w/cli_sg.txt" || true)" 1
+./heaptide stop "$d" > /dev/null 2>&1 || true
+cli_clean "$d"
+cli_srv cli_sf; d=$w/cli_sf; rc=0
+./heaptide soak "$d" --secs 1 > "$w/cli_sf.txt" 2>&1 || rc=$?
+expect soak_flat exit "$rc" 0
+expect soak_flat lines "$(grep -cE 'GROWN|NEW' "$w/cli_sf.txt" || true)" 0
+./heaptide stop "$d" > /dev/null 2>&1 || true
+cli_clean "$d"
+
 cli_clean
 if [[ -n ${alone:-} ]]; then
   if (( ${#fails[@]} )); then echo "FAIL ${#fails[@]}/$n ${fails[*]}"; exit 1; fi

@@ -113,6 +113,15 @@ case "${1:-}" in
         recover "$d"
         if (( killed )); then echo "heaptide: $killed processes needed SIGKILL: no leak scan at the end; the snapshot taken at stop is in $d/last-snapshot" >&2; exit 1; fi
         echo "heaptide: stopped; report with: heaptide report $d" >&2; exit 0 ;;
+  soak) use="FAIL heaptide: soak DIR --secs N [--fail-on new|grown|none]"
+        [[ -d ${2:-} && ${3:-} == --secs && ${4:-} =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "$use" >&2; exit 2; }
+        d=$2; s=$4; f=grown; shift 4
+        if (( $# )); then [[ $# == 2 && $1 == --fail-on && $2 =~ ^(new|grown|none)$ ]] || { echo "$use" >&2; exit 2; }; f=$2; fi
+        # a verdict by diff for a process that never ends: two labelled snapshots N seconds apart
+        "$here/heaptide" snapshot "$d" --label soak-a || { echo "FAIL heaptide: soak: the first snapshot failed" >&2; exit 1; }
+        sleep "$s"
+        "$here/heaptide" snapshot "$d" --label soak-b || { echo "FAIL heaptide: soak: the second snapshot failed" >&2; exit 1; }
+        exec "$here/heaptide" diff "$d/soak-a" "$d/soak-b" --fail-on "$f" ;;
   android|android-diff) exec "$here/scripts/heaptide-android" "$@" ;;  # an Android package's memory over time, no root
   run) shift ;;
   *) echo "usage: heaptide run [--gpu] [--py] [--py-depth N] [--every MS] [--snapshot-every S] [--gpu-timeline PARTS] [--no-children | --only NAME[,NAME]] [--out DIR] -- CMD... | heaptide report DIR [--json] [--top N] | heaptide snapshot DIR [--label NAME] | heaptide diff BASE NEW [--fail-on new|grown|none] | heaptide attach PID [--out DIR] | heaptide detach DIR | heaptide flame DIR [-o OUT.html] [--open]" >&2; exit 2 ;;
