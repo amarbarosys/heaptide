@@ -20,3 +20,4 @@ Each rule comes from a mistake: what broke -> rule.
 - A failed `git commit` left files staged, and the next handed-over commit swept them in (hook and
   release note in one commit) -> after a failed commit, `git reset -q` before handing over a commit line,
   and hand over `git add P && git commit P` with the same paths (`git commit P` alone rejects a new file).
+- A sampler loop ended at `elapsed + every > secs` and gave 5 samples for 30 s (a dumpsys takes 1 s) -> end on the first sample at or past N, and run the tool once against the real device before the commit.

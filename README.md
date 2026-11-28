@@ -178,6 +178,12 @@ engine is flat after that. For large processes, set a limit.
 Build targets with `-g` (Mojo: `-g1`, since full `-g` can fail on large parameterized kernels)
 to get file:line in the report.
 
+## An Android package, no root
+
+`heaptide android PKG --serial S --secs 30` samples `dumpsys meminfo` of a package over time through adb and prints
+first, last, peak and growth per metric; `heaptide android-diff A B` compares two runs. It shows which share grows, not
+the call site: `docs/android.md`.
+
 ## Aggregating in process is what makes it fast
 
 ```
@@ -232,13 +238,13 @@ Every subcommand and flag: [docs/api.md](docs/api.md).
 
 ## Every claim above has a check
 
-`tests/run.sh` runs 239 checks against planted bugs, with heaptrack and LeakSanitizer as oracles:
+`tests/run.sh` runs 242 checks on a machine without a GPU, and the GPU ones on ROCm, against planted bugs, with heaptrack and LeakSanitizer as oracles:
 exact leak bytes, file:line, the direct/indirect split, mmap regions, blocks held only by a
 thread's stack or register, interior pointers, fork, reserve-then-commit mappings, growth after a
 long setup, Python lines, HIP and Mojo GPU leaks, Mojo's CPU heap, who holds reachable memory, ASan
 programs, attaching to a running process, `diff`, the GPU timeline and Python frames in native
-stacks. `tests/run.sh --cpu` runs the 234 that need
-no GPU; CI runs those on Ubuntu 24.04 for every push.
+stacks, and the Android sampler against a replayed `dumpsys` capture. `tests/run.sh --cpu` runs the
+242 that need no GPU; CI runs those on Ubuntu 24.04 for every push.
 [docs/testing.md](docs/testing.md) lists them.
 
 ## For coding agents

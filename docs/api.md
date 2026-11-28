@@ -1,6 +1,6 @@
 # CLI reference
 
-heaptide is a command line tool. `./heaptide` is one bash launcher with seven subcommands. Run it
+heaptide is a command line tool. `./heaptide` is one bash launcher with nine subcommands. Run it
 from a clone after `./build.sh`, or from the release tarball. With no subcommand, or an unknown
 one, it prints the usage line and exits 2.
 
@@ -17,6 +17,7 @@ default.
 | [`attach`](#attach) | start tracing a running process |
 | [`detach`](#detach) | stop tracing it, no restart |
 | [`flame`](#flame) | write an interactive flame graph |
+| [`android`](#android) | an Android package's memory over time through adb, no root |
 
 A run directory (`DIR`, from `--out`) holds `heaptide.<pid>.bin` for each traced process and `root`
 (the pid of the first process). With `--py` it also holds `py.<pid>.txt` and `pyheld.<pid>.txt`.
@@ -60,7 +61,7 @@ none, or gets another flag, is exit 2.
 ```
 heaptide report DIR [--json] [--top N] [--supp FILE] [--no-default-supp]
                     [--fail-on any|leaks|growth|none] [--growth-limit MIB]
-                    [--folded leaked|live|peak|allocated|temporaries]
+                    [--folded leaked|live|peak|allocated|temporaries] [--kernels FILE] [--gui]
 ```
 
 Print the report for every process in `DIR`: LEAKS, GROWTH, PEAK, HOTSPOTS, TEMPORARIES, and
@@ -77,6 +78,7 @@ a killed process, `report` writes its `.bin` first.
 | `--growth-limit MIB` | fail GROWTH on a projected rise above MIB, whatever the mean (MIB > 0) |
 | `--kernels FILE` | a `rocprofv3 --kernel-trace -f csv` file of the same program: `GPU SCRATCH` (`gpu_scratch` in `--json`) lists only the kernels it dispatched |
 | `--folded M` | print `frame;frame;... bytes` lines for one metric, for speedscope, `flamegraph.pl` or inferno |
+| `--gui` | save the same text in `DIR/gui-report.txt` and show it in a window (`build/heaptide_gui`, built by `./build.sh` when imkit is present) |
 
 - Exit code: 0 clean, 1 a leak or growth as `--fail-on` says, 2 tool error (no `.bin`, damaged
   `.bin`, bad option). `--folded` always exits 0.
@@ -155,6 +157,28 @@ Write every call path as one offline HTML flame graph.
 
 - Exit code: 0 written, 2 usage or no report data.
 - Output: `OUT.html`, one self-contained page. stderr names the file and its size.
+
+## android
+
+```
+heaptide android PKG [--serial S] [--secs N] [--every S] [--out DIR]
+heaptide android-diff DIR_A DIR_B
+```
+
+Sample `dumpsys meminfo PKG` over adb, no root, and print first, last, peak and growth of the PSS per
+metric. Details and limits: [android.md](android.md).
+
+| Flag | Meaning |
+|---|---|
+| `--serial S` | the device (or `ANDROID_SERIAL`); required when more than one is attached |
+| `--secs N` | run length (default 30); it ends at the first sample at or past N |
+| `--every S` | whole seconds between samples, at least 1 (default 5) |
+| `--out DIR` | output directory (default `.work/heaptide-android`): `samples.tsv`, `meta.txt` |
+
+`android-diff` prints the last value of each metric and its growth inside each of the two runs.
+
+- Exit code: 0 done, 2 usage, more than one device without `--serial`, the package not running, or a
+  `dumpsys` layout it cannot read (`FAIL heaptide android: ...`).
 
 ## Environment
 
