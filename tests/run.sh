@@ -692,6 +692,8 @@ expect android unknown_rss "$(gawk -F'\t' '$3 == "unknown" { print $4 "/" $5 }' 
 expect android metrics "$(wc -l < "$w/android/samples.tsv")" 10
 expect android_diff same_run "$(./heaptide android-diff "$w/android" "$w/android" 2>&1 | gawk '$1 == "total" { print $4 }')" +0
 
+for t in tests/t_*.sh; do [[ -e $t ]] && . "$t"; done
+
 scope=""; (( cpu )) && scope=" (cpu only: GPU checks not run)"
 if (( ${#fails[@]} )); then echo "FAIL ${#fails[@]}/$n ${fails[*]}$scope"; exit 1; fi
 echo "PASS $n/$n$scope"
