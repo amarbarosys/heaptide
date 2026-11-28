@@ -780,6 +780,81 @@ static void sample(void) {
   if (tl) timeline(i);
 }
 static void detach(void);
+// Near-limit snapshot (HEAPTIDE_SNAPSHOT_AT, a comma list of percents, default 85,95, 0 = off): a program the
+// OOM killer is about to take leaves no leak scan, so the sampler takes one snapshot the first time use
+// crosses each percent of the limit. Use is read every tick, the limit every 10th. Limit and use come from
+// HEAPTIDE_MEM_LIMIT (bytes) against this process's own RSS; else the tightest cgroup v2 level of
+// /proc/self/cgroup (memory.max against memory.current); else /proc/meminfo (MemTotal against
+// MemTotal - MemAvailable). All reads are raw: no malloc in the sampler.
+static int snap_at[8] = {85, 95}, nsnap_at = 2, snap_hit[8];
+static uint64_t env_lim, mem_lim;  // HEAPTIDE_MEM_LIMIT; the limit last read (0: none known)
+static unsigned snap_hold_ms;      // tests only (HEAPTIDE_TEST_SNAPHOLD_MS): a snapshot child lives on after its report
+static int mem_src;                // where use comes from: 1 own RSS, 2 cgroup, 3 meminfo
+static char cg_cur[640];           // memory.current of the tightest limited cgroup level
+static uint64_t file_u64(const char *path) { char b[64]; return slurp(path, b, sizeof b) > 0 ? strtoull(b, 0, 10) : 0; }  // "max" reads 0
+static uint64_t own_rss(void) {
+  char b[128], *s;
+  return slurp("/proc/self/statm", b, sizeof b) > 0 && (s = strchr(b, ' ')) ? strtoull(s + 1, 0, 10) * (uint64_t)sysconf(_SC_PAGESIZE) : 0;
+}
+static void meminfo(uint64_t *total, uint64_t *avail) {
+  char b[4096], *t, *a;
+  *total = *avail = 0;
+  if (slurp("/proc/meminfo", b, sizeof b) <= 0) return;
+  if ((t = strstr(b, "MemTotal:"))) *total = strtoull(t + 9, 0, 10) << 10;
+  if ((a = strstr(b, "MemAvailable:"))) *avail = strtoull(a + 13, 0, 10) << 10;
+}
+// the cgroup v2 level with the least room (memory.max - memory.current), its limit; 0 when no level has one
+static uint64_t cg_limit(char *cur) {  // cur: the path of that level's memory.current, 640 B
+  char b[4096], p[640], *c, *nl;
+  uint64_t best = 0, room = ~0ULL;
+  cur[0] = 0;
+  if (slurp("/proc/self/cgroup", b, sizeof b) <= 0 || !(c = strstr(b, "0::"))) return 0;
+  if ((nl = strchr(c, '\n'))) *nl = 0;
+  for (c += 3;; *strrchr(c, '/') = 0) {
+    snprintf(p, sizeof p, "/sys/fs/cgroup%s/memory.max", c);
+    uint64_t mx = file_u64(p);
+    if (mx) {
+      snprintf(p, sizeof p, "/sys/fs/cgroup%s/memory.current", c);
+      uint64_t cu = file_u64(p), r = mx > cu ? mx - cu : 0;
+      if (r < room) room = r, best = mx, snprintf(cur, 640, "%s", p);
+    }
+    if (!strrchr(c, '/')) break;
+  }
+  return best;
+}
+static void mem_limit_read(void) {
+  uint64_t t, a;
+  mem_lim = 0; mem_src = 0;
+  if (env_lim) mem_lim = env_lim, mem_src = 1;
+  else if ((mem_lim = cg_limit(cg_cur))) mem_src = 2;
+  else if (meminfo(&t, &a), t) mem_lim = t, mem_src = 3;
+}
+static uint64_t mem_use(void) {
+  uint64_t t, a;
+  if (mem_src == 1) return own_rss();
+  if (mem_src == 2) return file_u64(cg_cur);
+  meminfo(&t, &a);
+  return t > a ? t - a : 0;
+}
+// 1 when a snapshot should be taken now (the message is printed); the first crossing of each percent counts once
+static int near_limit(unsigned tk) {
+  if (!nsnap_at) return 0;
+  if (!(tk % 10)) mem_limit_read();
+  if (!mem_lim) return 0;
+  uint64_t use = mem_use();
+  int pct = 0;
+  for (int i = 0; i < nsnap_at; i++)
+    if (!snap_hit[i] && use * 100 >= (uint64_t)snap_at[i] * mem_lim) snap_hit[i] = 1, pct = snap_at[i] > pct ? snap_at[i] : pct;
+  if (!pct) return 0;
+  uint64_t rss = own_rss(), blocks = nmm, room = mem_lim > use ? mem_lim - use : 0;
+  for (int i = 0; i < SHARDS; i++) blocks += live[i].n;
+  const char *why = rss < mem_lim / 4 ? "this process holds under a quarter of the limit"
+                  : child > 0 ? "the previous snapshot is still running"
+                  : blocks * 42 > room / 2 ? "its scan would need more than half of the room left" : 0;
+  if (why) dprintf(2, "heaptide: memory at %d%% of the limit: snapshot skipped, %s\n", pct, why);
+  else dprintf(2, "heaptide: memory at %d%% of the limit: snapshot\n", pct);
+  return !why;
+}
 static void *sampler(void *a) {
   (void)a;
   guard = 1;
@@ -792,6 +867,7 @@ static void *sampler(void *a) {
   struct stat st;
 #define MTIME(old) (!stat(trig, &st) ? st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec : (old))
   int64_t seen = MTIME(0);  // a request from before this process started is not its own
+  unsigned tk = 0;
   for (uint64_t next = now_ns() + snap_ns; !stop;) {
     sample();
     shm_maps();
@@ -800,6 +876,8 @@ static void *sampler(void *a) {
     if (child > 0 && syscall(SYS_wait4, child, 0, WNOHANG | __WCLONE, 0) == child) child = 0;
     int64_t m = MTIME(seen);
     if (child <= 0 && ((snap_ns && now_ns() >= next) || m != seen)) seen = m, py_snap(), report(0), next = now_ns() + snap_ns;
+    else if (near_limit(tk)) py_snap(), report(0), next = now_ns() + snap_ns;
+    tk++;
     nanosleep(&d, 0);
   }
   return 0;
@@ -1200,6 +1278,12 @@ static void report(int final) {
     guard = g; atomic_flag_clear(&reporting); return;
   }
   if (!final && !child && shm) syscall(SYS_mmap, shm, shm_n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, shm_fd, 0);  // its own copy
+  if (!final && !child) {  // the OOM killer takes the snapshot before the program
+    int f = open("/proc/self/oom_score_adj", O_WRONLY);
+    ssize_t k = f >= 0 ? write(f, "1000", 4) : 0;
+    if (f >= 0) close(f);
+    (void)k;
+  }
   if (final || !child) flush_all();  // the snapshot fork flushes its copy; in place, the batches stay with their owners
   peak_check(1);  // growth after the last 1% step; after the flush, so batched rows count
   // every block: live-table entries, plus mmap blocks in a side array (never put in the table)
@@ -1337,7 +1421,10 @@ static void report(int final) {
           final ? "" : "snapshot ", pid, sum[0], sum[1], live_total(CPU), live_total(GPU), live_total(HOST), live_total(MMAP), sum[2], n,
           scanned, nthr, outdir, pid);
   if (ndropped) dprintf(2, "heaptide: WARN pid=%d stack table full: %lu allocations on new stacks merged into one unnamed site the report leaves out\n", pid, (unsigned long)ndropped);
-  if (!final && !child) _exit(0);  // the snapshot fork
+  if (!final && !child) {  // the snapshot fork
+    if (snap_hold_ms) nanosleep(&(struct timespec){snap_hold_ms / 1000, (long)(snap_hold_ms % 1000) * 1000000}, 0);
+    _exit(0);
+  }
   finished = final;
   unvm(segs, 4096 * 16); unvm(all, (total + 1) * 8); unvm(mmv, (nmm + nd + 1) * 16);
   unvm(was, total + 1); unvm(work, (na + 1) * 8); unvm(starts, (na + 1) * 16); unvm(top, (ntop + 1) * 8); unvm(top2, (ntop / RUN + 1) * 8);
@@ -1451,27 +1538,12 @@ static uint32_t py_site(void) {
   return e[1];
 }
 static uint64_t py_drop_n, py_drop_b;
-// MemAvailable, or this cgroup's memory.max minus its usage when that is smaller (0: unknown)
+// MemAvailable, or the tightest cgroup level's memory.max minus its usage when that is smaller (0: unknown)
 static size_t avail_bytes(void) {
-  char b[4096], p[512]; ssize_t k; size_t av = 0;
-  int fd = open("/proc/meminfo", O_RDONLY);
-  if (fd >= 0 && (k = read(fd, b, sizeof b - 1)) > 0) { b[k] = 0; char *m = strstr(b, "MemAvailable:"); if (m) av = strtoull(m + 13, 0, 10) << 10; }
-  if (fd >= 0) close(fd);
-  if ((fd = open("/proc/self/cgroup", O_RDONLY)) >= 0 && (k = read(fd, b, sizeof b - 1)) > 0) {
-    b[k] = 0; char *c = strstr(b, "0::"), *nl;
-    if (c && (nl = strchr(c, '\n'))) {
-      *nl = 0; uint64_t mx = 0, cur = 0;
-      snprintf(p, sizeof p, "/sys/fs/cgroup%s/memory.max", c + 3);
-      int f = open(p, O_RDONLY);
-      if (f >= 0 && (k = read(f, b + 2048, 64)) > 0) { b[2048 + k] = 0; mx = strtoull(b + 2048, 0, 10); }  // "max" reads 0
-      if (f >= 0) close(f);
-      snprintf(p, sizeof p, "/sys/fs/cgroup%s/memory.current", c + 3);
-      if ((f = open(p, O_RDONLY)) >= 0 && (k = read(f, b + 2048, 64)) > 0) { b[2048 + k] = 0; cur = strtoull(b + 2048, 0, 10); }
-      if (f >= 0) close(f);
-      if (mx > cur && (!av || mx - cur < av)) av = mx - cur;
-    }
-  }
-  if (fd >= 0) close(fd);
+  char path[640];
+  uint64_t total, av, mx = cg_limit(path), cur = mx ? file_u64(path) : 0;
+  meminfo(&total, &av);
+  if (mx > cur && (!av || mx - cur < av)) av = mx - cur;
   return av;
 }  // blocks the capped live table had no room for
 static void py_track(void *p, size_t n) {
@@ -1769,6 +1841,13 @@ __attribute__((constructor)) static void init(void) {
   }
   if ((e = getenv("HEAPTIDE_GPU_TIMELINE")) && (tl_parts = atoi(e) & 7)) tl = cold((size_t)MAXSAMPLES * 16);
   if ((e = getenv("HEAPTIDE_SNAPSHOT_EVERY")) && atof(e) > 0) snap_ns = (uint64_t)(atof(e) * 1e9);
+  if ((e = getenv("HEAPTIDE_MEM_LIMIT")) && atoll(e) > 0) env_lim = (uint64_t)atoll(e);
+  if ((e = getenv("HEAPTIDE_TEST_SNAPHOLD_MS")) && atoi(e) > 0) snap_hold_ms = atoi(e);
+  if ((e = getenv("HEAPTIDE_SNAPSHOT_AT"))) {  // a comma list of percents; 0 or none valid: off
+    nsnap_at = 0;
+    for (const char *q = e; q && nsnap_at < 8; q = strchr(q, ',') ? strchr(q, ',') + 1 : 0)
+      if (atoi(q) > 0 && atoi(q) <= 100) snap_at[nsnap_at++] = atoi(q);
+  }
   // report on the usual stop signals, only where the program kept the default (it may set its own later)
   struct sigaction sa = {.sa_handler = on_term, .sa_flags = SA_RESTART}, old;
   for (int sig = SIGHUP; sig <= SIGTERM; sig++)

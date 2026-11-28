@@ -14,6 +14,10 @@
 # | c_attheap bit10 | an attached `.bin` header has flag bit 10 (1024): the samples' live column is the whole heap |
 # | c_attheap first_sample | `c_attheap` held 8 MiB before attach: the first sample is at least 8000000 B |
 # | c_attheap flat | it replaced blocks for 1.5 s: max - min of the live column is under 1 MiB |
+# | c_oom snapshot | `c_oom` at 90% of `HEAPTIDE_MEM_LIMIT=268435456`: a `snapshot pid=` line within 10 s, no `--snapshot-every` |
+# | c_oom lose | a copy of that directory reports `lose` with direct 655360 |
+# | c_oom child_oom_adj | the snapshot child's `oom_score_adj` reads 1000 (held with `HEAPTIDE_TEST_SNAPHOLD_MS`) |
+# | c_oom off | `HEAPTIDE_SNAPSHOT_AT=0`: no snapshot in 4 s |
 if ! declare -F expect >/dev/null; then set -euo pipefail; cd "$(dirname "$0")/.."; here=$PWD; cpu=0; [[ ${1:-} == --cpu ]] && cpu=1; w=.work/tests-shim; rm -rf "$w"; mkdir -p "$w"; ./build.sh >/dev/null; eval "$(sed -n '/^grepq() /p; /^fails=() n=0$/,/^$/p' tests/run.sh)"; alone=1; fi
 
 # stack_same: the O(d) repeat cut and the per-thread memo give the sites the nested loop gave
@@ -82,6 +86,23 @@ lv=$(./build/heaptide_report "$w/c_attheap" --flame-data --fail-on none 2>/dev/n
 lv=${lv:-0 99999999999}  # no samples: both fail
 (( ${lv%% *} >= 8000000 )) && ok "c_attheap first_sample=${lv%% *}" || bad c_attheap "first_sample '${lv%% *}', want >= 8000000 ($w/c_attheap)"
 (( ${lv##* } < 1048576 )) && ok "c_attheap flat=${lv##* }" || bad c_attheap "flat: live column moved ${lv##* } B, want < 1 MiB ($w/c_attheap)"
+
+# c_oom: a snapshot when the process nears its memory limit; the child dies first in an OOM kill
+cc -O0 -g -o build/c_oom tests/c_oom.c
+rm -rf "$w/c_oom"; HEAPTIDE_MEM_LIMIT=268435456 HEAPTIDE_TEST_SNAPHOLD_MS=20000 ./heaptide run --out "$w/c_oom" -- build/c_oom > "$w/c_oom.out" 2> "$w/c_oom.err" & p=$!
+waitfor 30 grep -qs full "$w/c_oom.out" || true
+waitfor 10 grep -qs "snapshot pid=" "$w/c_oom.err" || true
+snap=no; grep -qs "snapshot pid=" "$w/c_oom.err" && snap=yes
+expect c_oom snapshot "$snap" yes
+rm -rf "$w/c_oom_copy"; cp -r "$w/c_oom" "$w/c_oom_copy"
+expect c_oom lose "$(./build/heaptide_report "$w/c_oom_copy" --fail-on none 2>/dev/null | grep -F 'lose c_oom.c' | grep -cF 'direct 655360,' || true)" 1
+op=$(head -1 "$w/c_oom.out"); kid=$(pgrep -P "$op" | head -1 || true)
+expect c_oom child_oom_adj "$(cat "/proc/${kid:-0}/oom_score_adj" 2>/dev/null || echo none)" 1000
+pkill -KILL -P "$op" 2>/dev/null || true; kill -TERM "$op" 2>/dev/null || true; wait $p 2>/dev/null || true
+rm -rf "$w/c_oom_off"; HEAPTIDE_MEM_LIMIT=268435456 HEAPTIDE_SNAPSHOT_AT=0 ./heaptide run --out "$w/c_oom_off" -- build/c_oom > "$w/c_oom_off.out" 2> "$w/c_oom_off.err" & p=$!
+waitfor 30 grep -qs full "$w/c_oom_off.out" || true; sleep 4
+expect c_oom off "$(grep -c 'snapshot pid=' "$w/c_oom_off.err" || true)" 0
+kill -TERM "$(head -1 "$w/c_oom_off.out")" 2>/dev/null || true; wait $p 2>/dev/null || true
 
 if [[ -n ${alone:-} ]]; then
   scope=""; (( cpu )) && scope=" (cpu only: GPU checks not run)"
