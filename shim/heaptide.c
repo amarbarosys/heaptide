@@ -858,10 +858,11 @@ static void scan(const char *b, const char *e, uint64_t bit) {
       ent_t *x = (ent_t *)r[j]->v;
       // GPU/host blocks are never roots-reachable: the HIP runtime's own tables point at all of them
       if (w[j] < x->k + (x->v >> SIZE_SHIFT) && !(x->v & (REACH | INDIRECT)) && !heap(x->v)) {
-        // device memory: held, never read, so never queued
+        // device memory: held, never read, so never queued; pinned host memory is read like any block
         if (bit == REACH && !rt_seg && !(cur && rt_stack(cur))) {
           x->v |= REACH;
           if (!held[x->v & (REACH - 1)]) held[x->v & (REACH - 1)] = cur ? cur : 1ULL << 63 | (uint64_t)wa[j];
+          if (rows[x->v & (REACH - 1)].kind == HOST) work[nwork++] = x;
         }
       } else if (w[j] < x->k + (x->v >> SIZE_SHIFT) && !(x->v & (REACH | INDIRECT)) && heap(x->v) && !binned(w[j], x)) {
         x->v |= bit; work[nwork++] = x;
@@ -895,7 +896,7 @@ static void scan_copy(uint64_t a, uint64_t e, uint64_t bit, int stop) {
 static void contents(uint64_t p, uint64_t v, uint64_t bit) {
   int k = rows[v & (REACH - 1)].kind;
   if (k == CPU) scan((char *)p, (char *)p + (v >> SIZE_SHIFT), bit);
-  if (k == MMAP) scan_copy(p, p + (v >> SIZE_SHIFT), bit, 0);
+  if (k == MMAP || k == HOST) scan_copy(p, p + (v >> SIZE_SHIFT), bit, 0);  // host: pinned pages may refuse the copy
 }
 static void flood(uint64_t bit) {
   uint64_t root = cur;  // the root being scanned (0 a global, 1<<62 a thread): restored for the next word
@@ -1255,7 +1256,7 @@ static void report(int final) {
   flood(REACH);
   cur = 1ULL << 62; int scanned = scan_threads(); cur = 0;
   for (size_t i = 0; i < na; i++)
-    if (!(all[i]->v & (REACH | INDIRECT)) && heap(all[i]->v)) contents(all[i]->k, all[i]->v, INDIRECT), flood(INDIRECT);
+    if (!(all[i]->v & (REACH | INDIRECT)) && rows[all[i]->v & (REACH - 1)].kind != GPU) contents(all[i]->k, all[i]->v, INDIRECT), flood(INDIRECT);
   uint64_t *direct = vm((n + 1) * 24), *indirect = direct + n + 1, *blocks = indirect + n + 1, sum[3] = {0};
   if (!direct) goto nomem;
   for (size_t i = 0; i < na; i++) {

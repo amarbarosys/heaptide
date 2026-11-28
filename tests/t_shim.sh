@@ -6,6 +6,9 @@
 #   bash tests/t_shim.sh [--cpu]    # last line PASS n/n or FAIL k/n; --cpu skips the GPU part
 # Checks, one docs/testing.md row each:
 # | stack_same | `c_deep` (a 50-frame chain, a 20-deep self-recursion, leaks of 100, 200, 300 and 1000 B): the report's sites and folded stacks are byte-identical under the shim and one built with `-DHT_OLD_STACK` |
+# | c_hostscan direct | a fake `libamdhip64` (`hostmock.c`) and `c_hostscan`: a reached pinned host buffer is read (the block behind its first word is no leak), an unreached host buffer and a lost device block are direct leaks: 4096 + 32768 B |
+# | c_hostscan indirect | the block only a lost host buffer points at is an indirect leak: 500 B |
+# | hip_host | `hip_host.hip` on the real runtime, the same plant: the report's LEAKS name the lost pinned buffer (4096 B direct, line 13), the lost device block (32768 B, line 17) and the 500 B behind the buffer as indirect (line 14), and not the 1000 B behind the held buffer nor the held device block |
 if ! declare -F expect >/dev/null; then set -euo pipefail; cd "$(dirname "$0")/.."; here=$PWD; cpu=0; [[ ${1:-} == --cpu ]] && cpu=1; w=.work/tests-shim; rm -rf "$w"; mkdir -p "$w"; ./build.sh >/dev/null; eval "$(sed -n '/^grepq() /p; /^fails=() n=0$/,/^$/p' tests/run.sh)"; alone=1; fi
 
 # stack_same: the O(d) repeat cut and the per-thread memo give the sites the nested loop gave
@@ -22,6 +25,36 @@ same=same
 for f in sites leaked allocated; do cmp -s "$w/deep_new.$f" "$w/deep_old.$f" || same=differ; done
 (( $(wc -l < "$w/deep_new.leaked") == 4 )) || same=no-leaks  # the four planted leaks, so the files are not both empty
 expect deep stack_same "$same" same
+
+# c_hostscan: a reached host block is read, an unreached one in the INDIRECT pass, a device block never
+mkdir -p build/hm && cc -shared -fPIC -o build/hm/libamdhip64.so tests/hostmock.c &&
+  cc -O0 -g -o build/c_hostscan tests/c_hostscan.c -Lbuild/hm -lamdhip64 -Wl,-rpath,"$here/build/hm"
+run c_hostscan -- build/c_hostscan
+expect c_hostscan direct "$(sum c_hostscan direct)" 36864
+expect c_hostscan indirect "$(sum c_hostscan indirect)" 500
+
+# hip_host: the same plant against real HIP (queued through gpu-wait when it is installed)
+if (( cpu )); then
+  :
+elif [[ ${HEAPTIDE_NO_GPU:-} == 1 ]]; then
+  bad hip_host "skipped (HEAPTIDE_NO_GPU=1)"
+else
+  arch=${GPU_ARCH:-$(rocminfo 2>/dev/null | grep -om1 'gfx[0-9a-f]*' || true)}
+  queue=(); command -v gpu-wait >/dev/null && queue=(gpu-wait run --priority 90 --vram 1 --timeout 120 --label heaptide-tests --)
+  GPU_BARE_ALLOW=1 timeout 120 /opt/rocm/bin/hipcc -g --offload-arch="$arch" -o build/hip_host tests/hip_host.hip 2> "$w/hipcc_host.err" ||
+    bad hip_host "build failed ($w/hipcc_host.err)"
+  rm -rf "$w/hip_host"
+  "${queue[@]}" bash -c "cd '$here' && ./heaptide run --out $w/hip_host -- build/hip_host 2> $w/hip_host.err" >/dev/null 2>&1 || true
+  ./build/heaptide_report "$w/hip_host" --fail-on none --top 5 > "$w/hip_host.txt" 2>&1 || true
+  lk=$(sed -n '/^LEAKS/,/^GROWTH/p' "$w/hip_host.txt")
+  hh=ok
+  for pat in "(direct 32768, indirect 0, 1 blocks) gpu  plant() hip_host.hip:17" "(direct 4096, indirect 0, 1 blocks) host  plant() hip_host.hip:13" \
+             "(direct 0, indirect 500, 1 blocks) cpu  plant() hip_host.hip:14"; do
+    grep -qF -- "$pat" <<<"$lk" || hh="missing '$pat'"
+  done
+  grep -qE 'hip_host\.hip:(10|11|15):' <<<"$lk" && hh="a held block is listed as a leak"
+  expect hip_host leaks "$hh" ok
+fi
 
 if [[ -n ${alone:-} ]]; then
   scope=""; (( cpu )) && scope=" (cpu only: GPU checks not run)"
