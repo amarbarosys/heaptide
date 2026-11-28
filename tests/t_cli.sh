@@ -21,8 +21,9 @@ cli_pat="^$PWD/build/c_(srv|killsnap)( |$)"
 cli_clean() { local d=${1:-}; pkill -KILL -f -- "$cli_pat" 2>/dev/null || true; [[ -z ${rp:-} ]] || cli_reap
               [[ -z $d ]] || ./heaptide report "$d" >/dev/null 2>&1 || true; }
 # cli_srv NAME [ARGS]: c_srv under `run` behind a shell's "&" job; sets rp (the wrapper) and sp (the server)
+# bash, never sh: dash (Ubuntu's sh) resets SIGTERM after the shim set its handler and ends by _exit(), so as root it never writes a report
 cli_srv() { local t=$1; shift; rm -rf "$w/$t"; sp=
-            ./heaptide run --out "$w/$t" -- sh -c "$PWD/build/c_srv $* & wait" > "$w/$t.out" 2> "$w/$t.err" & rp=$!
+            ./heaptide run --out "$w/$t" -- bash -c "$PWD/build/c_srv $* & wait" > "$w/$t.out" 2> "$w/$t.err" & rp=$!
             waitfor 20 grep -qs ready "$w/$t.out" || true
             sp=$(pgrep -nf -- "^$PWD/build/c_srv( |$)" || true); }
 cli_gone() { ! kill -0 "$1" 2>/dev/null; }
