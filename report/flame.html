@@ -8,18 +8,21 @@
 <title>heaptide flame</title>
 <style>
 :root {
-  --bg: #0b0d12; --bg2: #11141b; --panel: rgba(18, 22, 31, .78); --line: rgba(255, 255, 255, .07);
-  --text: #e7eaf0; --muted: #8a93a6; --faint: #5b6375; --accent: #ffb454; --accent-ink: #1a1206;
-  --hit: #ffe066; --ok: #5ee0a0; --warn: #ff7a6b; --shadow: 0 12px 40px rgba(0, 0, 0, .45);
-  --ui: system-ui, -apple-system, "Segoe UI", Inter, Roboto, sans-serif;
-  --mono: ui-monospace, "JetBrains Mono", "SF Mono", "Cascadia Code", Menlo, monospace;
+  /* amarbaro design tokens (Carbon Dark Deck): amarbaroHQ/brand/tokens.css */
+  --bg: #080B10; --bg2: #0F141D; --panel: rgba(12, 16, 23, .86); --line: #1E2736;
+  --text: #F3F6FA; --muted: #94A3B8; --faint: #77879E; --accent: #9DAE51; --accent-ink: #080B10;
+  --hit: #B5C862; --ok: #22C55E; --warn: #EF4444; --shadow: 0 12px 40px rgba(0, 0, 0, .5);
+  --grid-dot: rgba(157, 174, 81, .18);
+  --ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
   --ease-out: cubic-bezier(.23, 1, .32, 1);
   color-scheme: dark;
 }
 :root[data-theme="light"] {
-  --bg: #f6f7f9; --bg2: #ffffff; --panel: rgba(255, 255, 255, .8); --line: rgba(15, 20, 30, .08);
-  --text: #171b24; --muted: #5d6576; --faint: #9aa1b0; --accent: #d9790f; --accent-ink: #fff;
-  --hit: #f2c500; --shadow: 0 12px 40px rgba(20, 30, 50, .14);
+  --bg: #F5F7F9; --bg2: #FFFFFF; --panel: rgba(255, 255, 255, .86); --line: #D0D8E2;
+  --text: #0A0F16; --muted: #334155; --faint: #5A687D; --accent: #55661F; --accent-ink: #FFFFFF;
+  --hit: #637824; --ok: #15803D; --warn: #DC2626; --shadow: 0 12px 40px rgba(20, 30, 50, .14);
+  --grid-dot: rgba(85, 102, 31, .22);
   color-scheme: light;
 }
 * { box-sizing: border-box; }
@@ -34,11 +37,11 @@ header {
   backdrop-filter: saturate(160%) blur(14px); -webkit-backdrop-filter: saturate(160%) blur(14px);
 }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 650; letter-spacing: -.01em; white-space: nowrap; }
-.brand i { width: 18px; height: 18px; border-radius: 5px; background: conic-gradient(from 200deg, #ffb454, #ff7a59, #b07cff, #4fd1c5, #ffb454); }
+.brand svg { width: 20px; height: 20px; display: block; }
 .brand small { color: var(--muted); font-weight: 450; }
-.seg { display: inline-flex; padding: 3px; gap: 2px; border-radius: 10px; background: var(--line); }
+.seg { display: inline-flex; padding: 3px; gap: 2px; border-radius: 6px; background: var(--line); }
 .seg button {
-  border: 0; background: transparent; padding: 5px 10px; border-radius: 7px; cursor: pointer; color: var(--muted);
+  border: 0; background: transparent; padding: 5px 10px; border-radius: 4px; cursor: pointer; color: var(--muted);
   transition: background-color 150ms ease, color 150ms ease;
 }
 .seg button b { display: block; font-size: 11px; font-weight: 500; color: var(--faint); }
@@ -56,7 +59,7 @@ header {
 .spacer { flex: 1; }
 .search { position: relative; }
 .search input {
-  width: 240px; padding: 6px 10px 6px 28px; border-radius: 9px; border: 1px solid var(--line); background: var(--bg2); outline: none;
+  width: 240px; padding: 6px 10px 6px 28px; border-radius: 4px; border: 1px solid var(--line); background: var(--bg2); outline: none;
   transition: border-color 150ms ease, box-shadow 150ms ease;
 }
 .search input:focus { border-color: color-mix(in srgb, var(--accent) 60%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
@@ -118,7 +121,7 @@ footer span { white-space: nowrap; }
 </head>
 <body>
 <header>
-  <div class="brand"><i></i>heaptide <small>flame</small></div>
+  <div class="brand"><svg viewBox="0 0 512 512" aria-label="amarbaro"><defs><linearGradient id="lc" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#0E7F78"/><stop offset="1" stop-color="#3FE0C6"/></linearGradient><linearGradient id="lr" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4A6E6B"/><stop offset="1" stop-color="#9FC4BF"/></linearGradient><radialGradient id="ls"><stop offset="0" stop-color="#EAFFFB"/><stop offset="1" stop-color="#3FE0C6"/></radialGradient></defs><g fill="none" stroke-linecap="round" transform="translate(-88.83 -21.82) scale(1.3470)"><g stroke="url(#lr)"><path d="M256 250V290" stroke-width="19"/><path d="M256 290L327.9 325.1M256 290V370M256 290L184.1 325.1" stroke-width="14"/></g><g stroke="url(#lc)"><path d="M256 250V172" stroke-width="30"/><path d="M256 172L166.8 85.9M256 172V48M256 172L345.2 85.9" stroke-width="25"/></g><circle cx="256" cy="250" r="46" fill="url(#ls)" stroke="none"/></g></svg>heaptide <small>flame</small></div>
   <select id="proc" title="process"></select>
   <div class="seg" id="metrics"></div>
   <div class="chips" id="kinds"></div>
@@ -290,15 +293,15 @@ const stats = { nodes: 0, drawn: 0, ms: 0, frames: 0 };
 window.__ht = { stats, S, data: DATA };
 
 // ---------- colors ----------
-const HUE = { user: 32, python: 268, system: 220, jit: 330, cpu: 210, gpu: 172, host: 195, mmap: 150, root: 220 };
+const HUE = { user: 70, python: 88, system: 215, jit: 40, cpu: 70, gpu: 142, host: 172, mmap: 52, root: 215 };  // olive family + slate (tokens)
 function hash(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return (h >>> 0) / 4294967296; }
 function fill(lab, selfFrac) {
   const dark = S.theme === "dark", h = HUE[lab.cat] ?? 32, j = hash(lab.name);
   const sys = lab.cat === "system" || lab.cat === "root";
   const lib = sys && lab.file ? hash(lab.file.split("/").slice(-2).join("/")) : j;  // a library keeps one tint
-  const hue = sys ? 200 + lib * 45 : h + (j - .5) * (lab.cat === "user" ? 26 : 14);
-  const sat = sys ? 16 + lib * 16 : lab.cat === "user" ? 82 : 62;
-  const lit = (dark ? 46 : 70) + j * 8 + selfFrac * (dark ? 14 : 8) - (sys ? (dark ? 14 : 0) : 0);
+  const hue = sys ? 206 + lib * 14 : h + (j - .5) * (lab.cat === "user" ? 26 : 14);  // system stays slate
+  const sat = sys ? 12 + lib * 12 : lab.cat === "user" ? 42 : 34;
+  const lit = (dark ? 42 : 68) + j * 8 + selfFrac * (dark ? 12 : 8) - (sys ? (dark ? 16 : 0) : 0);
   return `hsl(${hue.toFixed(1)} ${sat.toFixed(0)}% ${lit.toFixed(1)}%)`;
 }
 const ink = () => S.theme === "dark" ? "rgba(8,10,14,.92)" : "rgba(15,18,25,.9)";
@@ -354,6 +357,8 @@ function draw() {
   const t0 = performance.now(), [w, h] = size(), tot = W.total[0] || 1;
   const bg = getComputedStyle(root).getPropertyValue("--bg");
   ctx.fillStyle = bg; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = getComputedStyle(root).getPropertyValue("--grid-dot");  // the amarbaro dotted grid
+  for (let y = 12; y < h; y += 24) for (let x = 12; x < w; x += 24) ctx.fillRect(x, y, 1.5, 1.5);
   $("empty").hidden = W.total[0] > 0;
   ctx.font = FONT; ctx.textBaseline = "middle"; charW = ctx.measureText("0000000000").width / 10;
   const scale = w / (S.zw * tot), x0 = S.zx * tot, zd = W.depth[S.zoom];
@@ -465,7 +470,7 @@ function timeline() {
   $("tlnote").innerHTML = n >= 2 ? `${p.attached ? "attached · " : ""}live <b class="num">${human(Math.max(...s.cpu))}</b> peak${Math.max(...s.gpu) ? ` · gpu <b class="num">${human(Math.max(...s.gpu))}</b>` : ""} · ${s.t[n - 1]} s` : "run too short for a timeline";
   if (n < 2) return;
   const tmax = s.t[n - 1] || 1;
-  for (const [arr, hue] of [[s.cpu, 32], [s.gpu, 172]]) {
+  for (const [arr, hue] of [[s.cpu, 70], [s.gpu, 142]]) {
     const vmax = Math.max(...arr);
     if (!vmax) continue;
     const grad = g.createLinearGradient(0, 0, 0, h);

@@ -89,7 +89,7 @@ A fifth section, **PYTHON**, appears with `--py`: still-allocated memory by Pyth
 The report exits 1 because there are leaks (`--fail-on` picks what counts).
 
 `--gui` shows the same report in a window, the wheel scrolls. `./build.sh` builds it (`build/heaptide_gui`, imkit) only
-when `mojo-imkit` is checked out next to this repo (`IMKIT=` overrides); the CLI never needs it.
+when imkit is checked out next to this repo (`../mojo/mojo-libs/libs/imkit`, or the older `../mojo/mojo-imkit`; `IMKIT=` overrides); the CLI never needs it.
 
 ![heaptide report --gui on examples/demo.c](docs/img/gui.png)
 
