@@ -33,3 +33,12 @@ Each rule comes from a mistake: what broke -> rule.
   with and 24000 without the scrub, on 4 loaded cores, gave 0 failures each, so the guess proved nothing ->
   a failing CI step uploads `.work/tests*` and the log (`upload-artifact`), and a test change for a flake needs a
   run that fails without it.
+- Builders turned off commit signing because "no windows" (Windows the OS) read as "no pinentry window"; 29 commits
+  went unsigned -> every commit is signed (`git commit -S`), and the signature column shows only G before a tag.
+- The flame page shipped from v1.0.0 in its own palette (amber, rainbow logo, purple frames) -> every page or window
+  heaptide draws uses the amarbaro tokens (amarbaroHQ/brand/tokens.css); a screenshot commit names pixel samples
+  (background 080B10, olive accent).
+- A README screenshot was redone on a small program and drew 5 boxes where the old one drew 936 -> a new screenshot
+  matches or beats the old one's drawn count (flame footer: nodes, drawn) before it replaces it.
+- `heaptide report --gui` ran the window through gpu-wait, which passes no environment, so IMKIT_SHOT never reached
+  it -> imkit's variables are forwarded by name (launcher), and screenshots come from IMKIT_SHOT only.
