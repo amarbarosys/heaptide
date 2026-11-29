@@ -33,6 +33,14 @@ recover() {
     rm -f "$f"
   done
 }
+# traced DIR: the pids of the live processes whose table names DIR (DIR is a line of its own in the header)
+traced() {
+  local f h out; out=$(readlink -f "$1")
+  for f in /dev/shm/heaptide."$(id -u)".*; do
+    [[ -f $f ]] && kill -0 "${f##*.}" 2>/dev/null || continue
+    h=$(head -c 8192 "$f" | tr '\0' '\n'); ! grep -qxF -- "$out" <<<"$h" || echo "${f##*.}"
+  done
+}
 case "${1:-}" in
   report) shift; [[ -d ${1:-} ]] && recover "$1"; HEAPTIDE_DEFAULT_SUPP=${HEAPTIDE_DEFAULT_SUPP:-$here/report/default.supp}
     if [[ " $* " == *" --gui "* ]]; then  # --gui: the same report text, saved in DIR and shown in a window (build/heaptide_gui)
@@ -46,11 +54,15 @@ case "${1:-}" in
     exec "$here/build/heaptide_report" "$@" ;;
   snapshot) [[ -d ${2:-} && ( -z ${3:-} || ( $3 == --label && ${4:-} =~ ^[A-Za-z0-9._-]+$ ) ) ]] ||
               { echo "FAIL heaptide: snapshot DIR [--label NAME]   (DIR: the run's --out; NAME: letters, digits, . _ -)" >&2; exit 2; }
-            # every traced process answers the new mtime; this returns once the root's report (any, if the
-            # root is gone) is newer than the request. --label NAME keeps this state in DIR/NAME (hard links)
-            s=$2/snapshot; touch "$s"; r=$(cat "$2/root" 2>/dev/null || true); [[ -n $r && -d /proc/$r ]] || r='*'
+            # every traced process answers the new mtime; this returns once each process traced into DIR at
+            # the request (and still alive) has a report newer than it, or any report when none is listed.
+            # --label NAME keeps this state in DIR/NAME (hard links): a child that answered late was missing
+            s=$2/snapshot; mapfile -t want < <(traced "$2"); touch "$s"
+            fresh() { [[ -n $(find "$2" -maxdepth 1 -name "heaptide.$1.bin" -newer "$s" -print -quit) ]]; }
             for _ in $(seq 600); do
-              [[ -n $(find "$2" -maxdepth 1 -name "heaptide.$r.bin" -newer "$s" -print -quit) ]] || { sleep 0.1; continue; }
+              ok=1; for p in "${want[@]}"; do kill -0 "$p" 2>/dev/null || continue; fresh "$p" "$2" || { ok=0; break; }; done
+              (( ${#want[@]} )) || fresh '*' "$2" || ok=0
+              (( ok )) || { sleep 0.1; continue; }
               if [[ -n ${4:-} ]]; then shopt -s nullglob; f=("$2"/heaptide.*.bin "$2"/py.*.txt "$2"/pyheld.*.txt); mkdir -p "$2/$4"; ln -f "${f[@]}" "$2/$4/"; fi
               echo "heaptide: snapshot written to $2${4:+ and kept in $2/$4}" >&2; exit 0
             done
@@ -94,11 +106,7 @@ case "${1:-}" in
   stop) use="FAIL heaptide: stop DIR [--grace S]"; [[ -d ${2:-} ]] || { echo "$use" >&2; exit 2; }
         d=$2; g=30; shift 2
         if (( $# )); then [[ $# == 2 && $1 == --grace && $2 =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "$use" >&2; exit 2; }; g=$2; fi
-        out=$(readlink -f "$d"); live=()
-        for f in /dev/shm/heaptide."$(id -u)".*; do  # the live processes whose table names DIR (DIR is a line of its own in the header)
-          [[ -f $f ]] || continue; kill -0 "${f##*.}" 2>/dev/null || continue
-          h=$(head -c 8192 "$f" | tr '\0' '\n'); ! grep -qxF -- "$out" <<<"$h" || live+=("${f##*.}")
-        done
+        mapfile -t live < <(traced "$d")
         (( ${#live[@]} )) || { echo "FAIL heaptide: stop: no live process traced into $d" >&2; exit 2; }
         "$here/heaptide" snapshot "$d" || echo "heaptide: warning: no snapshot taken before the stop" >&2  # the safety net for a SIGKILL
         r=$(cat "$d/root" 2>/dev/null || true)

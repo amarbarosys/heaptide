@@ -102,6 +102,8 @@ cli_srv cli_sf; d=$w/cli_sf; rc=0
 ./heaptide soak "$d" --secs 1 > "$w/cli_sf.txt" 2>&1 || rc=$?
 expect soak_flat exit "$rc" 0
 expect soak_flat lines "$(grep -cE 'GROWN|NEW' "$w/cli_sf.txt" || true)" 0
+# a labelled snapshot holds every traced process (shell root and c_srv), not only the first to answer
+expect soak_label files "$(find "$d/soak-a" -maxdepth 1 -name 'heaptide.*.bin' | wc -l)" 2
 ./heaptide stop "$d" > /dev/null 2>&1 || true
 cli_clean "$d"
 
